@@ -1,0 +1,286 @@
+{
+  "info": {
+    "name": "Yango Delivery API (Delivery Bridge Bolivia)",
+    "description": "API oficial de Yango Delivery (Express), según la documentación leída el 16/12/2026.\n\n1. Pide a tu manager de Yango Delivery el acceso de empresa y el token (cuenta → Integración → Obtener token).\n2. Pon el token en la variable \"token\" de la colección (pestaña Variables). NUNCA lo compartas ni lo subas a otro lado.\n3. Empieza por \"1. Precio moto\": NO crea pedidos ni cobra.\n\n⚠ \"3. Crear pedido\" crea un pedido real (sin confirmar). \"5. Confirmar\" hace que Yango busque repartidor: solo con un pedido real y autorizado.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "host",
+      "value": "https://b2b.delivery.yango.tech"
+    },
+    {
+      "key": "token",
+      "value": ""
+    },
+    {
+      "key": "claim_id",
+      "value": ""
+    },
+    {
+      "key": "version",
+      "value": "1"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Precio moto (check-price, courier) — no crea pedido",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          },
+          {
+            "key": "Accept-Language",
+            "value": "es"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"items\": [\n    {\n      \"quantity\": 1,\n      \"pickup_point\": 1,\n      \"dropoff_point\": 2\n    }\n  ],\n  \"route_points\": [\n    {\n      \"id\": 1,\n      \"coordinates\": [\n        -63.18046531636772,\n        -17.80406437442183\n      ],\n      \"fullname\": \"Santa Cruz de la Sierra, Calle Curuyuqui 3\"\n    },\n    {\n      \"id\": 2,\n      \"coordinates\": [\n        -63.17,\n        -17.785\n      ],\n      \"fullname\": \"Santa Cruz de la Sierra, Avenida Brasil 60\"\n    }\n  ],\n  \"requirements\": {\n    \"taxi_class\": \"courier\"\n  },\n  \"skip_door_to_door\": false\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{host}}/b2b/cargo/integration/v2/check-price",
+          "host": [
+            "{{host}}"
+          ],
+          "path": [
+            "b2b",
+            "cargo",
+            "integration",
+            "v2",
+            "check-price"
+          ],
+          "query": []
+        }
+      }
+    },
+    {
+      "name": "2. Precio auto (check-price, express) — no crea pedido",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          },
+          {
+            "key": "Accept-Language",
+            "value": "es"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"items\": [\n    {\n      \"quantity\": 1,\n      \"pickup_point\": 1,\n      \"dropoff_point\": 2\n    }\n  ],\n  \"route_points\": [\n    {\n      \"id\": 1,\n      \"coordinates\": [\n        -63.18046531636772,\n        -17.80406437442183\n      ],\n      \"fullname\": \"Santa Cruz de la Sierra, Calle Curuyuqui 3\"\n    },\n    {\n      \"id\": 2,\n      \"coordinates\": [\n        -63.17,\n        -17.785\n      ],\n      \"fullname\": \"Santa Cruz de la Sierra, Avenida Brasil 60\"\n    }\n  ],\n  \"requirements\": {\n    \"taxi_class\": \"express\"\n  },\n  \"skip_door_to_door\": false\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{host}}/b2b/cargo/integration/v2/check-price",
+          "host": [
+            "{{host}}"
+          ],
+          "path": [
+            "b2b",
+            "cargo",
+            "integration",
+            "v2",
+            "check-price"
+          ],
+          "query": []
+        }
+      }
+    },
+    {
+      "name": "3. ⚠ Crear pedido (claims/create) — sin confirmar",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const j = pm.response.json();",
+              "if (j.id) { pm.collectionVariables.set('claim_id', j.id); pm.collectionVariables.set('version', j.version); }"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          },
+          {
+            "key": "Accept-Language",
+            "value": "es"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "description": "Crea un pedido en Yango SIN confirmar (no busca repartidor). request_id debe ser único por pedido; {{$guid}} genera uno nuevo cada vez.",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"items\": [\n    {\n      \"title\": \"Pedido de prueba\",\n      \"quantity\": 1,\n      \"cost_value\": \"0\",\n      \"cost_currency\": \"BOB\",\n      \"pickup_point\": 1,\n      \"droppof_point\": 2\n    }\n  ],\n  \"route_points\": [\n    {\n      \"point_id\": 1,\n      \"visit_order\": 1,\n      \"type\": \"source\",\n      \"address\": {\n        \"fullname\": \"Santa Cruz de la Sierra, Calle Curuyuqui 3\",\n        \"coordinates\": [\n          -63.18046531636772,\n          -17.80406437442183\n        ],\n        \"comment\": \"Recoger pedido Motoclick\"\n      },\n      \"contact\": {\n        \"name\": \"Sucursal\",\n        \"phone\": \"+59170000000\",\n        \"email\": \"correo@empresa.com\"\n      }\n    },\n    {\n      \"point_id\": 2,\n      \"visit_order\": 2,\n      \"type\": \"destination\",\n      \"address\": {\n        \"fullname\": \"Santa Cruz de la Sierra, Avenida Brasil 60\",\n        \"coordinates\": [\n          -63.17,\n          -17.785\n        ],\n        \"comment\": \"Entregar al cliente\"\n      },\n      \"contact\": {\n        \"name\": \"Cliente\",\n        \"phone\": \"+59170000000\"\n      }\n    }\n  ],\n  \"client_requirements\": {\n    \"taxi_class\": \"courier\"\n  },\n  \"emergency_contact\": {\n    \"name\": \"Sucursal\",\n    \"phone\": \"+59170000000\"\n  },\n  \"comment\": \"Prueba Delivery Bridge\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{host}}/b2b/cargo/integration/v2/claims/create?request_id={{$guid}}",
+          "host": [
+            "{{host}}"
+          ],
+          "path": [
+            "b2b",
+            "cargo",
+            "integration",
+            "v2",
+            "claims",
+            "create"
+          ],
+          "query": [
+            {
+              "key": "request_id",
+              "value": "{{$guid}}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "4. Estado del pedido (claims/info)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const j = pm.response.json();",
+              "if (j.version) pm.collectionVariables.set('version', j.version);"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          },
+          {
+            "key": "Accept-Language",
+            "value": "es"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{host}}/b2b/cargo/integration/v2/claims/info?claim_id={{claim_id}}",
+          "host": [
+            "{{host}}"
+          ],
+          "path": [
+            "b2b",
+            "cargo",
+            "integration",
+            "v2",
+            "claims",
+            "info"
+          ],
+          "query": [
+            {
+              "key": "claim_id",
+              "value": "{{claim_id}}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "5. ⚠ Confirmar pedido (claims/accept) — Yango busca repartidor",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          },
+          {
+            "key": "Accept-Language",
+            "value": "es"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "description": "SOLO con un pedido real y autorizado. Usa la versión de claims/info; la oferta vale ~10 minutos.",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"version\": {{version}}\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{host}}/b2b/cargo/integration/v2/claims/accept?claim_id={{claim_id}}",
+          "host": [
+            "{{host}}"
+          ],
+          "path": [
+            "b2b",
+            "cargo",
+            "integration",
+            "v2",
+            "claims",
+            "accept"
+          ],
+          "query": [
+            {
+              "key": "claim_id",
+              "value": "{{claim_id}}"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

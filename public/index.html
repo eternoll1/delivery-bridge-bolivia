@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="es">
+  <!-- Panel local de Yango Bridge (lo entrega server.cjs con el token de sesión insertado) -->
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="bridge-token" content="__TOKEN__" />
+    <title>Yango Bridge | Panel local</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/qr.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <!-- ENCABEZADO: título y estado del celular -->
+    <header>
+      <div>
+        <span class="eyebrow">DELIVERY BRIDGE BOLIVIA / LABORATORIO LOCAL</span>
+        <h1>Gestión de envíos</h1>
+        <p>Importación de pedidos y cotización automática de Envíos.</p>
+      </div>
+      <div class="header-actions">
+        <!-- Avisos de cambio de estado del repartidor (notificación + sonido) -->
+        <button id="notifyToggle" class="secondary" title="Avisar cuando cambie el estado de un envío">
+          🔔 Activar avisos
+        </button>
+        <span id="status" class="pill">Comprobando Android…</span>
+      </div>
+    </header>
+    <main>
+      <!-- PESTAÑAS: "Preparar envíos" (workView) y "Cierres e historial" (reportView) -->
+      <nav class="actions tabs" aria-label="Secciones">
+        <button id="tabWork" aria-pressed="true">Preparar envíos</button
+        ><button id="tabReport" class="secondary" aria-pressed="false">Cierres e historial</button>
+      </nav>
+      <!-- ===================== PESTAÑA 1: PREPARAR ENVÍOS ===================== -->
+      <div id="workView">
+        <!-- 00 · Importar pedidos JSON (pegar o elegir archivo) -->
+        <section class="panel importer">
+          <div class="sectionhead">
+            <div>
+              <small>00 / INTEGRACIÓN</small>
+              <h2>Importar pedidos JSON</h2>
+            </div>
+          </div>
+          <label
+            >JSON de tu plataforma<textarea
+              id="importText"
+              rows="5"
+              placeholder="Pega un pedido, un array o varios JSON separados por líneas."
+            ></textarea></label
+          ><label
+            >O selecciona un archivo JSON<input
+              id="importFile"
+              type="file"
+              accept=".json,.txt,application/json,text/plain"
+          /></label>
+          <div class="actions">
+            <button id="importSample" class="secondary">Ejemplo ficticio</button
+            ><button id="importOrders">Importar y comparar</button>
+          </div>
+          <p id="importResult" role="status" class="hint"></p>
+          <label class="check"
+            ><input id="autoPrepare" type="checkbox" /> Flujo anterior: preparar Yango
+            automáticamente al importar (sin comparar)</label
+          >
+          <div id="importedList" aria-label="Pedidos importados"></div>
+          <p class="hint">
+            Enter o Importar y comparar: guarda el pedido y consulta los precios de todos los
+            proveedores (fase 1). Después eliges el proveedor y se prepara solo ese envío (fase 2).
+            Shift+Enter inserta una línea. Los lotes se guardan y muestran un botón por pedido.
+            Nunca se solicita un repartidor automáticamente. Pedidos históricos o asignados: solo
+            consulta.
+          </p>
+        </section>
+        <!-- 01 · Comparador de envíos: dos flujos separados (moto / auto) -->
+        <section class="panel" id="comparePanel" hidden>
+          <div class="sectionhead">
+            <div>
+              <small>FASE 1 / COMPARADOR</small>
+              <h2 id="compareTitle">Comparador de envíos</h2>
+            </div>
+            <!-- Detener: no consulta los proveedores que faltan (termina el actual) -->
+            <button id="compareStop" class="secondary" hidden>Detener</button>
+            <button id="compareAgain" class="secondary">Cotizar de nuevo</button>
+          </div>
+          <!-- Pestañas: "Envíos" (moto, se cotiza al importar) y "Envíos en auto"
+               (paquetes grandes; se cotiza solo al abrir esta pestaña) -->
+          <nav class="service-tabs" aria-label="Tipo de envío">
+            <button id="svcMoto" aria-pressed="true">Envíos</button
+            ><button id="svcAuto" aria-pressed="false">Envíos en auto</button>
+          </nav>
+          <p class="service-mode" id="serviceMode">
+            <strong>Transporte de paquetes en moto</strong><br /><span>Modo predeterminado</span>
+          </p>
+          <p id="compareStatus" class="hint" role="status"></p>
+          <!-- Una fila por proveedor: nombre, estado, precio y botón Elegir -->
+          <ul id="compareRows" class="offers"></ul>
+          <!-- Enlace de Yango (el mismo del QR de Motoclick) y la ruta que resolvió Yango.
+               El celular por USB no necesita el QR: el servidor abre el enlace directo. -->
+          <div id="yangoLink" class="yango-link" hidden>
+            <p id="yangoRoute"></p>
+            <div class="actions">
+              <button id="showQr" class="secondary">Ver QR de Yango</button>
+              <button id="copyLink" class="secondary">Copiar enlace</button>
+            </div>
+            <div id="qrBox" class="qr-box" hidden></div>
+          </div>
+          <!-- Estado del envío: el operador avisa que ya pidió (empieza a contar el
+               tiempo sin repartidor) o que ya hay repartidor. -->
+          <div class="actions" id="statusActions" hidden>
+            <button id="markRequested">Ya pedí el envío (Solicitado)</button>
+            <button id="markOnWay" class="secondary">Repartidor asignado (En camino)</button>
+            <button id="markDelivered" class="secondary">Entregado</button>
+            <span id="shipmentStatus" class="pill"></span>
+          </div>
+          <!-- Historial del pedido con fecha y hora -->
+          <details id="logBox">
+            <summary>Historial del pedido</summary>
+            <ol id="logList" class="order-log"></ol>
+          </details>
+          <p class="hint">
+            Tarifa real: leída en la app del proveedor en ese momento (puede cambiar). Estimación
+            interna: cálculo propio con cotizaciones anteriores, NO es una tarifa y no se puede
+            elegir. Elegir guarda tu decisión; preparar no solicita el repartidor: la confirmación
+            final siempre es manual en el celular.
+          </p>
+        </section>
+        <!-- Dos columnas: izquierda = formulario y detalles; derecha = visor del celular -->
+        <div class="layout">
+          <section class="panel">
+            <div class="sectionhead">
+              <div>
+                <small>01 / PEDIDOS</small>
+                <h2 id="form-title">Nuevo registro</h2>
+              </div>
+              <button id="reset" class="secondary" type="button">Nuevo</button>
+            </div>
+            <p id="routeDetail" class="hint"></p>
+            <p id="liveQuote" class="hint" role="status"></p>
+            <form id="record">
+              <div class="fields">
+                <label>ID de orden *<input name="order_id" required maxlength="80" /></label
+                ><label
+                  >Nombre del pedido *<input name="order_name" required maxlength="160" /></label
+                ><label>Cliente *<input name="customer" required maxlength="160" /></label
+                ><label>Teléfono *<input name="phone" type="tel" required maxlength="40" /></label
+                ><label>Sucursal<input name="branch" maxlength="120" /></label
+                ><label
+                  >Distancia (km)<input
+                    name="distance"
+                    type="number"
+                    min="0"
+                    max="10000"
+                    step="0.001" /></label
+                ><label
+                  >Cotización (Bs)<input name="quote" type="number" min="0" step="0.01" /></label
+                ><label
+                  >Costo final (Bs)<input name="final" type="number" min="0" step="0.01" /></label
+                ><label
+                  >Método de pago<select name="payment">
+                    <option>Sin definir</option>
+                    <option>Efectivo</option>
+                    <option>QR</option>
+                    <option>Tarjeta</option>
+                  </select></label
+                ><label
+                  >Estado<select name="status">
+                    <option>Pendiente</option>
+                    <option>Cotizado</option>
+                    <option>Solicitado</option>
+                    <option>En camino</option>
+                    <option>Entregado</option>
+                    <option>Cancelado</option>
+                    <option>En revisión</option>
+                  </select></label
+                ><label class="wide"
+                  >Observaciones<textarea name="notes" maxlength="1000" rows="3"></textarea>
+                </label>
+              </div>
+              <p class="hint">
+                Guardar no solicita un repartidor. La cotización se lee de Yango; el costo final y
+                el estado de entrega se registran manualmente.
+              </p>
+              <button type="submit">Guardar registro</button>
+            </form>
+            <div class="line"></div>
+            <!-- Panel de mensajes de recogida/entrega (visible al editar un pedido importado) -->
+            <section id="detailsPanel" hidden>
+              <h2>Preparar detalles del envío</h2>
+              <p id="detailsStatus" class="hint" role="status"></p>
+              <label>Destinatario<input value="Yo (cuenta de Yango)" readonly /></label
+              ><label
+                >Mensaje de recogida (remitente)<textarea
+                  id="pickupMessage"
+                  rows="3"
+                  maxlength="700"
+                ></textarea></label
+              ><label
+                >Mensaje de entrega (destinatario)<textarea
+                  id="deliveryMessage"
+                  rows="4"
+                  maxlength="700"
+                ></textarea></label
+              ><label
+                >Plantilla de recogida por sucursal<textarea
+                  id="pickupTemplate"
+                  rows="3"
+                  maxlength="700"
+                ></textarea></label
+              ><label
+                >Plantilla de entrega por sucursal<textarea
+                  id="deliveryTemplate"
+                  rows="4"
+                  maxlength="700"
+                ></textarea>
+              </label>
+              <p class="hint">
+                Variables: {sucursal}, {cliente}, {telefono}, {orden}. Si el comercio es QPOS o SAP,
+                corrige el nombre real de la sucursal en la plantilla. No se solicita ningún envío.
+              </p>
+              <div class="actions">
+                <button id="regenerate" class="secondary">Regenerar mensaje</button
+                ><button id="saveDraft" class="secondary">Guardar mensaje</button
+                ><button id="saveTemplate" class="secondary">Guardar plantilla de sucursal</button
+                ><button id="prepareDetails">Reintentar preparación</button>
+              </div>
+              <p class="hint">
+                Comprueba origen, destino y precio antes de confirmar manualmente. Para escribir por
+                ADB se eliminan tildes; otros caracteres no compatibles se dejan para edición
+                manual.
+              </p>
+              <div class="line"></div>
+            </section>
+            <!-- Abrir un enlace de ruta manualmente -->
+            <h2>Abrir una ruta en Yango</h2>
+            <label
+              >Enlace del pedido (opcional)<input
+                id="url"
+                type="url"
+                placeholder="https://yango.go.link/route?…"
+            /></label>
+            <div class="actions">
+              <button id="sample" class="secondary">Cargar ruta de prueba</button
+              ><button id="open">Enviar por Yango</button>
+            </div>
+            <p class="hint">
+              Abre la ruta y busca Envíos y su tarifa. No confirma ninguna solicitud.
+            </p>
+          </section>
+          <!-- 02 · Visor del celular: clic = tocar, arrastrar = deslizar -->
+          <section class="panel viewer">
+            <div class="sectionhead">
+              <div>
+                <small>02 / ANDROID</small>
+                <h2>Celular remoto</h2>
+              </div>
+              <button class="secondary" id="toggle">Mostrar pantalla</button>
+            </div>
+            <p class="hint">
+              Prueba privada: tu teléfono personal puede mostrar notificaciones. No compartas esta
+              pantalla ni ingreses datos bancarios aquí.
+            </p>
+            <div id="screenbox">
+              <p id="placeholder">Pantalla pausada</p>
+              <img id="screen" alt="Pantalla Android" hidden draggable="false" />
+            </div>
+            <div class="actions">
+              <button id="back" class="secondary" disabled>← Atrás</button
+              ><button id="refresh" class="secondary">Comprobar USB</button>
+            </div>
+            <p id="viewerResult" role="status" class="hint"></p>
+            <p class="hint">
+              Capturas periódicas, no vídeo continuo. Clic para tocar; arrastra para deslizar. No se
+              guardan capturas.
+            </p>
+          </section>
+        </div>
+      </div>
+      <!-- ================ PESTAÑA 2: CIERRES E HISTORIAL ================ -->
+      <section class="panel history" id="reportView" hidden>
+        <div class="sectionhead">
+          <div>
+            <small>03 / CIERRES Y RESPALDOS</small>
+            <h2>Cierres e historial</h2>
+          </div>
+          <button id="backup" class="secondary">Crear respaldo SQLite</button>
+        </div>
+        <div class="actions">
+          <button id="today" class="secondary">Hoy</button
+          ><button id="week" class="secondary">Esta semana</button
+          ><button id="allDays" class="secondary">Todo el historial</button>
+        </div>
+        <div class="fields report-filters">
+          <label>Desde (Bolivia)<input id="reportFrom" type="date" /></label
+          ><label>Hasta (Bolivia)<input id="reportTo" type="date" /></label
+          ><label class="wide"
+            >Tipo de periodo<select id="reportBasis">
+              <option value="registered">Fecha de registro en Bridge</option>
+              <option value="activity">Actividad registrada en el periodo</option>
+            </select></label
+          >
+        </div>
+        <div class="actions">
+          <button id="applyReport">Consultar periodo</button
+          ><button id="export" class="secondary">Descargar CSV (Excel)</button
+          ><button id="exportJson" class="secondary">Descargar JSON + bitácora</button>
+        </div>
+        <p id="reportStatus" role="status" class="hint"></p>
+        <div class="metrics report-metrics">
+          <article><small>Registros</small><strong id="count">0</strong></article>
+          <article>
+            <small>Distancia estimada registrada</small><strong id="km">0 km</strong>
+          </article>
+          <article><small>Costo final registrado</small><strong id="total">—</strong></article>
+        </div>
+        <p id="reportCounts" class="hint"></p>
+        <p class="hint">
+          Los importes finales son datos registrados manualmente por ahora, no pagos bancarios
+          verificados. Los registros históricos y las pruebas pueden aparecer en el listado. La
+          actividad incluye cambios desde la instalación de esta versión; los datos del listado son
+          los valores actuales, no un cierre contable congelado.
+        </p>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Orden / pedido</th>
+                <th>Cliente</th>
+                <th>Distancia</th>
+                <th>Cotización</th>
+                <th>Costo final</th>
+                <th>Origen / Yango / pago</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p class="hint">
+          El JSON incluye los datos de los registros y sus movimientos del periodo. Contiene datos
+          personales: guárdalo en un lugar autorizado. El respaldo SQLite incluye toda la base; la
+          primera copia diaria se crea automáticamente mientras funciona el servidor. Copia los
+          respaldos importantes a otro disco seguro.
+        </p>
+      </section>
+      <p id="message" role="status"></p>
+      <!-- Avisos en pantalla (cambios de estado del repartidor) -->
+      <div id="toasts" class="toasts" aria-live="assertive"></div>
+    </main>
+    <!-- PIE DE PÁGINA -->
+    <footer>
+      Delivery Bridge Bolivia v0.5.0 · Prototipo independiente, no afiliado a Yango · Solo 127.0.0.1
+    </footer>
+  </body>
+</html>

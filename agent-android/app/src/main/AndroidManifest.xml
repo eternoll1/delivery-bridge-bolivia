@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Delivery Agent (solo lectura). No tiene pantallas, no pide permisos especiales
+  ni accesibilidad: se ejecuta como "instrumentación" desde la PC por USB
+  (am instrument) y solo mientras la PC lo mantiene en marcha.
+  INTERNET: solo para abrir un puerto local 127.0.0.1 (la PC llega por adb forward).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Delivery Agent" android:hasCode="true" />
+    <instrumentation
+        android:name=".AgentInstrumentation"
+        android:label="Delivery Agent (lectura de pantalla)"
+        android:targetPackage="bo.deliverybridge.agent" />
+</manifest>

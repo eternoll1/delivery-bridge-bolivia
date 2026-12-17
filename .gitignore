@@ -1,0 +1,41 @@
+# Delivery Bridge Bolivia — lo que NUNCA se sube
+# Datos, secretos y registros viven FUERA de esta carpeta (D:\YangoBridge\database,
+# config, backups, logs, diagnosticos); estas reglas son una segunda protección.
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+config/
+database/
+backups/
+logs/
+diagnosticos/
+consultas-codex/
+.env
+*.token
+yango-api.json
+
+# Compilación de la APK (Delivery Agent)
+agent-android/.gradle/
+agent-android/.kotlin/
+agent-android/build/
+agent-android/app/build/
+agent-android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Instrucciones internas de desarrollo (viven fuera del repositorio)
+AGENTS.md
+CLAUDE.md
+.claude/
+.codex/
+docs-internos/
+
+# Varios
+node_modules/
+.vscode/
+.idea/
+Thumbs.db

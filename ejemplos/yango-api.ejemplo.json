@@ -1,0 +1,11 @@
+{
+  "_ayuda": "Copia este archivo como ..\\config\\yango-api.json (fuera del repositorio), pon tu token y reinicia el servidor. NUNCA subas ni compartas yango-api.json.",
+  "token": "",
+  "host": "https://b2b.delivery.yango.tech",
+  "remitente": {
+    "nombre": "Sucursal",
+    "telefono": "+59170000000",
+    "email": "correo@empresa.com"
+  },
+  "envios": false
+}

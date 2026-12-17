@@ -1,0 +1,4 @@
+# Finales de línea LF en el repositorio (el código se escribe así)
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary

@@ -1,0 +1,1505 @@
+'use strict';
+/**
+ * ============================================================================
+ *  INTERFAZ WEB DEL PANEL (public/app.js) — se ejecuta en el navegador
+ * ============================================================================
+ *  Secciones de este archivo:
+ *    1. Utilidades: llamadas a la API, mensajes, formato de dinero y distancia
+ *    2. Formulario de registro (nuevo / editar) y tabla de registros
+ *    3. Abrir una ruta manualmente y estado del USB
+ *    4. Visor del celular: capturas periódicas, toques y deslizamientos
+ *    5. Pestañas y "Cierres e historial" (reportes, descargas, respaldo)
+ *    6. Importar pedidos JSON y consultar / preparar en Yango
+ *    7. Panel "Preparar detalles": mensajes y plantillas por sucursal
+ *
+ *  Toda la lógica importante (base de datos, celular) está en el servidor;
+ *  aquí solo se muestran datos y se envían órdenes a /api/....
+ *  Los textos se insertan siempre con textContent (nunca HTML), por seguridad.
+ * ============================================================================
+ */
+
+// ---------------------------------------------------------------------------
+// 1. UTILIDADES
+// ---------------------------------------------------------------------------
+
+// $('id') = atajo de document.getElementById. El token viene en la página
+// (el servidor lo inserta) y se envía en cada llamada a la API.
+const $ = id => document.getElementById(id),
+  token = document.querySelector('meta[name=bridge-token]').content;
+
+/**
+ * Llama a la API del servidor. Sin data → GET; con data → POST con JSON.
+ * Si el servidor responde con error, lanza un Error con su mensaje.
+ */
+async function api(p, data) {
+  const r = await fetch('/api/' + p, {
+    headers: {
+      'X-Bridge-Token': token,
+      ...(data === undefined ? {} : { 'Content-Type': 'application/json' })
+    },
+    ...(data === undefined ? {} : { method: 'POST', body: JSON.stringify(data) })
+  });
+  if (!r.ok) {
+    let msg = 'Error ' + r.status;
+    try {
+      msg = (await r.json()).error || msg;
+    } catch {}
+    throw Error(msg);
+  }
+  return r;
+}
+/** Muestra un mensaje de estado (abajo de la página y bajo el visor del celular). */
+function msg(t) {
+  $('message').textContent = t;
+  $('viewerResult').textContent = t;
+}
+const form = $('record'); // formulario de registro
+let editId = null, // id del registro que se está editando (null = registro nuevo)
+  rows = []; // todos los registros, tal como los devuelve /api/records
+/** Centavos → "Bs 12,50" (formato boliviano). */
+const money = n =>
+  n == null
+    ? '—'
+    : 'Bs ' +
+      (n / 100).toLocaleString('es-BO', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+/** Metros → "2,08 km". */
+const km = n =>
+  n == null ? '—' : (n / 1000).toLocaleString('es-BO', { maximumFractionDigits: 3 }) + ' km';
+
+// ---------------------------------------------------------------------------
+// 2. FORMULARIO DE REGISTRO Y TABLA
+// ---------------------------------------------------------------------------
+
+/** Limpia el formulario para crear un registro nuevo. */
+function reset() {
+  clearDetails();
+  $('routeDetail').textContent = '';
+  $('liveQuote').textContent = '';
+  form.reset();
+  editId = null;
+  $('form-title').textContent = 'Nuevo registro';
+}
+$('reset').onclick = reset;
+/**
+ * Carga un registro en el formulario para editarlo y abre su panel de
+ * detalles. Los importes se pasan de centavos/metros a Bs/km para mostrarlos.
+ * Devuelve la promesa de carga de detalles (por si alguien quiere esperarla).
+ */
+function edit(r) {
+  showWork();
+  const pendingDetails = loadDetails(r);
+  showSavedQuotes(r);
+  $('routeDetail').textContent = '';
+  showQuote(r);
+  editId = r.id;
+  for (const k of [
+    'order_id',
+    'order_name',
+    'customer',
+    'phone',
+    'branch',
+    'payment',
+    'status',
+    'notes'
+  ])
+    form.elements[k].value = r[k];
+  for (const [k, v, f] of [
+    ['distance', r.distance_m, 1000],
+    ['quote', r.quote_cents, 100],
+    ['final', r.final_cents, 100]
+  ])
+    form.elements[k].value = v == null ? '' : v / f;
+  $('form-title').textContent = 'Editar orden ' + r.order_id;
+  form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  return pendingDetails;
+}
+/** Vuelve a pedir todos los registros al servidor (y refresca el reporte si está visible). */
+async function load() {
+  rows = await (await api('records')).json();
+  if (!$('reportView').hidden) await refreshReport();
+}
+/**
+ * Dibuja la tabla de registros (pestaña Cierres). Por cada fila, botones:
+ *  - Editar            → carga el registro en el formulario
+ *  - Ruta              → muestra origen, destino y datos del proveedor
+ *  - Consultar ruta    → abre la ruta en Yango y guarda la tarifa
+ *  - Preparar en Yango → (solo elegibles) cotiza y rellena el formulario
+ */
+function renderRows(filtered) {
+  const tbody = $('rows');
+  tbody.replaceChildren();
+  if (!filtered.length) {
+    const tr = tbody.insertRow(),
+      td = tr.insertCell();
+    td.colSpan = 7;
+    td.textContent = 'Todavía no hay registros.';
+    return;
+  }
+  for (const r of filtered) {
+    const tr = tbody.insertRow();
+    // Columnas: orden, cliente, distancia, cotización, costo final, estado.
+    for (const text of [
+      r.order_id + ' / ' + r.order_name,
+      r.customer + ' · ' + r.phone,
+      km(r.distance_m),
+      r.live_quote
+        ? money(JSON.parse(r.live_quote).preRequest ?? JSON.parse(r.live_quote).moto) + ' (moto)'
+        : money(r.quote_cents),
+      money(r.final_cents),
+      (r.source_status ? 'Origen: ' + r.source_status + ' · ' : '') +
+        (r.eligible === 0 ? 'Solo consulta' : r.status + ' / ' + r.payment)
+    ])
+      tr.insertCell().textContent = text;
+    const btn = document.createElement('button');
+    btn.className = 'secondary';
+    btn.textContent = 'Editar';
+    btn.onclick = () => edit(r);
+    const cell = tr.insertCell();
+    cell.append(btn);
+    // Botones extra solo para pedidos importados (los que tienen metadata).
+    if (r.metadata) {
+      const meta = JSON.parse(r.metadata);
+      const detail = document.createElement('button');
+      detail.className = 'secondary';
+      detail.textContent = 'Ruta';
+      detail.onclick = () => {
+        edit(r);
+        $('routeDetail').textContent =
+          'Recogida: ' +
+          meta.from +
+          '\nEntrega: ' +
+          meta.to +
+          '\nProveedor: ' +
+          meta.provider +
+          ' · ' +
+          (meta.providerId || 'Sin referencia') +
+          '\nCosto original: ' +
+          (meta.base == null ? 'Sin dato' : meta.base + ' ' + meta.currency) +
+          '\nEstado original: ' +
+          r.source_status;
+      };
+      cell.append(' ', detail);
+      const preview = document.createElement('button');
+      preview.className = 'secondary';
+      preview.textContent = 'Consultar ruta';
+      preview.onclick = async () => {
+        preview.disabled = true;
+        try {
+          await consultOrder(r.order_id);
+        } catch (e) {
+          msg(e.message);
+        } finally {
+          preview.disabled = false;
+        }
+      };
+      cell.append(' ', preview);
+      const compareBtn = document.createElement('button');
+      compareBtn.className = 'secondary';
+      compareBtn.textContent = 'Comparar precios';
+      compareBtn.onclick = async () => {
+        compareBtn.disabled = true;
+        try {
+          await compareOrder(r.order_id, 'moto');
+        } catch (e) {
+          msg(e.message);
+        } finally {
+          compareBtn.disabled = false;
+        }
+      };
+      cell.append(' ', compareBtn);
+      if (r.eligible === 1 && ['Pendiente', 'Cotizado'].includes(r.status)) {
+        const prepare = document.createElement('button');
+        prepare.textContent = 'Preparar en Yango';
+        prepare.onclick = async () => {
+          if (
+            !confirm(
+              'Verifica que la orden sigue pendiente y sin otro repartidor. ¿Preparar la ruta y los mensajes sin pedir repartidor?'
+            )
+          )
+            return;
+          prepare.disabled = true;
+          try {
+            await consultOrder(r.order_id, 'prepare');
+          } catch (e) {
+            msg(e.message);
+          } finally {
+            prepare.disabled = false;
+          }
+        };
+        cell.append(' ', prepare);
+      }
+    }
+  }
+}
+// Guardar el formulario (crea o actualiza según editId).
+form.onsubmit = async e => {
+  e.preventDefault();
+  const btn = form.querySelector('button[type=submit]');
+  btn.disabled = true;
+  try {
+    await api('records', { ...Object.fromEntries(new FormData(form)), id: editId });
+    await load();
+    reset();
+    msg('Registro guardado en SQLite.');
+  } catch (e) {
+    msg(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// 3. ABRIR UNA RUTA MANUALMENTE Y ESTADO DEL USB
+// ---------------------------------------------------------------------------
+
+// Botón "Cargar ruta de prueba": rellena un enlace de ejemplo en Santa Cruz.
+$('sample').onclick = () => {
+  $('url').value =
+    'https://yango.go.link/route?start-lat=-17.78329&start-lon=-63.18212&end-lat=-17.7645&end-lon=-63.1950&ref=yangobridge&adj_t=vokme8e_nd9s9z9&lang=es&adj_deeplink_js=1&adj_fallback=https%3A%2F%2Fyango.com%2F';
+};
+// Botón "Enviar por Yango": abre el enlace escrito (o la app si está vacío) y cotiza.
+$('open').onclick = async () => {
+  const b = $('open');
+  b.disabled = true;
+  try {
+    if (!active) toggle();
+    msg('Abriendo Yango…');
+    const r = await (await api('open', { url: $('url').value.trim() })).json();
+    msg(
+      r.quote
+        ? 'Envíos en moto ' + money(r.quote.moto) + ' · Consulta sin pedido vinculado.'
+        : r.warning || 'Yango recibió el comando. No se ha confirmado ningún envío.'
+    );
+    refreshScreen();
+  } catch (e) {
+    msg(e.message);
+  } finally {
+    b.disabled = false;
+  }
+};
+/** Consulta si el celular está conectado por USB y lo muestra arriba a la derecha. */
+async function status() {
+  try {
+    const s = await (await api('status')).json();
+    $('status').textContent = s.connected ? '● Android conectado' : 'Android no conectado';
+  } catch {
+    $('status').textContent = 'Android no conectado';
+  }
+}
+$('refresh').onclick = status;
+
+// ---------------------------------------------------------------------------
+// 4. VISOR DEL CELULAR
+// ---------------------------------------------------------------------------
+// No es video: se pide una captura PNG cada ~0,9 s. "generation" es un número
+// que cambia cada vez que se pausa/reanuda, para descartar capturas que
+// llegan tarde de un ciclo anterior.
+let active = false, // ¿el visor está encendido?
+  generation = 0, // ciclo actual del visor
+  timer = null, // temporizador de la próxima captura
+  objectUrl = null, // URL temporal de la imagen mostrada (se libera al cambiarla)
+  touchBusy = false; // ¿hay un toque enviándose?
+const img = $('screen');
+/** Enciende o pausa el visor. */
+function toggle() {
+  active = !active;
+  generation++;
+  clearTimeout(timer);
+  $('toggle').textContent = active ? 'Pausar pantalla' : 'Mostrar pantalla';
+  $('back').disabled = !active;
+  $('placeholder').hidden = false;
+  $('placeholder').textContent = active ? 'Cargando pantalla…' : 'Pantalla pausada';
+  img.hidden = true;
+  if (objectUrl) {
+    URL.revokeObjectURL(objectUrl);
+    objectUrl = null;
+  }
+  img.removeAttribute('src');
+  if (active) frame(generation);
+}
+$('toggle').onclick = toggle;
+/** Reinicia el visor (lo deja encendido) para ver de inmediato la pantalla nueva. */
+function refreshScreen() {
+  if (active) toggle();
+  toggle();
+}
+/** Pide una captura, la muestra y programa la siguiente (solo si sigue en el mismo ciclo g). */
+async function frame(g) {
+  if (!active || g !== generation) return;
+  try {
+    const blob = await (await api('screen')).blob();
+    if (!active || g !== generation) return;
+    const next = URL.createObjectURL(blob);
+    const old = objectUrl;
+    objectUrl = next;
+    img.src = next;
+    img.hidden = false;
+    $('placeholder').hidden = true;
+    if (old) URL.revokeObjectURL(old);
+  } catch (e) {
+    if (active && g === generation) {
+      img.hidden = true;
+      $('placeholder').hidden = false;
+      $('placeholder').textContent = e.message;
+    }
+  } finally {
+    if (active && g === generation) timer = setTimeout(() => frame(g), 900);
+  }
+}
+/** Posición del ratón sobre la imagen, en proporción 0-1 (el servidor la pasa a píxeles). */
+function pos(e) {
+  const r = img.getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+    y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height))
+  };
+}
+// Clic = toque; arrastrar más del 2,5 % de la imagen = deslizamiento.
+// No se permite tocar mientras hay una automatización en curso (consulting).
+let start = null; // punto donde empezó a presionarse
+img.onpointerdown = e => {
+  if (!active || consulting || touchBusy || !img.naturalWidth) return;
+  e.preventDefault();
+  img.setPointerCapture(e.pointerId);
+  start = pos(e);
+};
+img.onpointercancel = () => (start = null);
+img.onpointerup = async e => {
+  if (!start || !active || touchBusy) {
+    start = null;
+    return;
+  }
+  const a = start,
+    z = pos(e);
+  start = null;
+  touchBusy = true;
+  try {
+    await api('touch', Math.hypot(z.x - a.x, z.y - a.y) > 0.025 ? { ...a, x2: z.x, y2: z.y } : a);
+  } catch (e) {
+    msg(e.message);
+  } finally {
+    touchBusy = false;
+  }
+};
+// Botón "← Atrás" del visor.
+$('back').onclick = async () => {
+  if (consulting) return;
+  try {
+    await api('back', {});
+  } catch (e) {
+    msg(e.message);
+  }
+};
+// ---------------------------------------------------------------------------
+// 5. PESTAÑAS Y CIERRES E HISTORIAL
+// ---------------------------------------------------------------------------
+
+/** Día de hoy (o de la fecha d) en Bolivia, formato AAAA-MM-DD. */
+function localDay(d = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/La_Paz',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(d);
+}
+/** Muestra la pestaña "Preparar envíos". */
+function showWork() {
+  $('workView').hidden = false;
+  $('reportView').hidden = true;
+  $('tabWork').className = '';
+  $('tabReport').className = 'secondary';
+  $('tabWork').setAttribute('aria-pressed', 'true');
+  $('tabReport').setAttribute('aria-pressed', 'false');
+}
+/** Muestra la pestaña "Cierres e historial" y carga el reporte. */
+function showReport() {
+  $('workView').hidden = true;
+  $('reportView').hidden = false;
+  $('tabWork').className = 'secondary';
+  $('tabReport').className = '';
+  $('tabWork').setAttribute('aria-pressed', 'false');
+  $('tabReport').setAttribute('aria-pressed', 'true');
+  refreshReport();
+}
+/** Parámetros del periodo elegido (?from=&to=&basis=) para la API de reportes. */
+function reportQuery() {
+  return new URLSearchParams({
+    from: $('reportFrom').value,
+    to: $('reportTo').value,
+    basis: $('reportBasis').value
+  }).toString();
+}
+// reportSeq evita que una respuesta lenta pise a una consulta más reciente.
+let reportSeq = 0;
+/** Pide el reporte del periodo y actualiza los indicadores y la tabla. */
+async function refreshReport() {
+  const seq = ++reportSeq;
+  try {
+    $('reportStatus').textContent = 'Consultando…';
+    const d = await (await api('reports?' + reportQuery())).json();
+    if (seq !== reportSeq) return;
+    const s = d.summary;
+    $('count').textContent = s.records;
+    $('km').textContent = km(s.distance_m);
+    $('total').textContent = s.final_count ? money(s.final_cents) : 'Sin costos finales';
+    $('reportCounts').textContent =
+      `Con cotizacion: ${s.quoted} · Con costo final registrado: ${s.final_count} · Solo consulta: ${s.consult_only} · Movimientos del periodo: ${s.events}`;
+    $('reportStatus').textContent =
+      `Periodo: ${d.period.from || 'inicio'} a ${d.period.to || 'sin limite'} · Hora Bolivia. Bitacora desde ${localDay(new Date(d.baseline_at))}.`;
+    const ids = new Set(d.records.map(r => r.order_id));
+    renderRows(rows.filter(r => ids.has(r.order_id)));
+  } catch (e) {
+    if (seq === reportSeq) $('reportStatus').textContent = e.message;
+  }
+}
+/** Fija el rango de fechas y refresca el reporte. */
+function setDays(from, to) {
+  $('reportFrom').value = from;
+  $('reportTo').value = to;
+  refreshReport();
+}
+// Botones de pestañas y atajos de periodo (Hoy, Esta semana —desde el lunes—, Todo).
+$('tabWork').onclick = showWork;
+$('tabReport').onclick = showReport;
+$('today').onclick = () => setDays(localDay(), localDay());
+$('week').onclick = () => {
+  const today = localDay(),
+    d = new Date(today + 'T12:00:00Z');
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  setDays(d.toISOString().slice(0, 10), today);
+};
+$('allDays').onclick = () => setDays('', '');
+$('applyReport').onclick = refreshReport;
+$('reportFrom').value = localDay();
+$('reportTo').value = localDay();
+/** Descarga el reporte del periodo como archivo (format = 'csv' o 'json'). */
+async function downloadReport(format) {
+  try {
+    const r = await api('reports/' + format + '?' + reportQuery()),
+      blob = await r.blob(),
+      url = URL.createObjectURL(blob),
+      a = document.createElement('a');
+    a.href = url;
+    a.download =
+      (r.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/)?.[1] ||
+      'delivery.' + format;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) {
+    $('reportStatus').textContent = e.message;
+  }
+}
+$('export').onclick = () => downloadReport('csv');
+$('exportJson').onclick = () => downloadReport('json');
+// Botón "Crear respaldo SQLite".
+$('backup').onclick = async () => {
+  const b = $('backup');
+  b.disabled = true;
+  try {
+    const r = await (await api('reports/backup', {})).json();
+    $('reportStatus').textContent = 'Respaldo guardado en backups/sqlite/' + r.file;
+  } catch (e) {
+    $('reportStatus').textContent = e.message;
+  } finally {
+    b.disabled = false;
+  }
+};
+// Al cerrar la pestaña: detener el visor y liberar la imagen.
+window.addEventListener('pagehide', () => {
+  active = false;
+  generation++;
+  clearTimeout(timer);
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+});
+// Arranque de la página: cargar registros y comprobar el celular.
+load().catch(e => msg(e.message));
+status();
+
+// ---------------------------------------------------------------------------
+// 6. IMPORTAR PEDIDOS Y CONSULTAR / PREPARAR EN YANGO
+// ---------------------------------------------------------------------------
+
+// Elegir un archivo JSON: su contenido se copia en el cuadro de texto.
+$('importFile').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  if (f.size > 1800000) {
+    $('importResult').textContent = 'Archivo demasiado grande.';
+    return;
+  }
+  $('importText').value = await f.text();
+};
+// Botón "Ejemplo ficticio": pega un pedido de prueba.
+$('importSample').onclick = () => {
+  $('importText').value = JSON.stringify(
+    {
+      id: 'DEMO-001',
+      status: 'pending',
+      storeName: 'Comercio ficticio',
+      customerName: 'Cliente de prueba',
+      customerPhone: '+59170000000',
+      from_address: 'Plaza de prueba',
+      to_address: 'Destino de prueba',
+      from_latitude: -17.78329,
+      from_longitude: -63.18212,
+      to_latitude: -17.7645,
+      to_longitude: -63.195,
+      meters_estimated_distance: 2080,
+      currency: 'BOB',
+      base_cost: 10
+    },
+    null,
+    2
+  );
+};
+/** Muestra la última cotización guardada del registro r (moto, auto, cargo, precio antes de Pedir). */
+function showQuote(r) {
+  const q = r?.live_quote ? JSON.parse(r.live_quote) : null;
+  $('liveQuote').textContent = q
+    ? `Última cotización Yango (Envíos): Moto ${money(q.moto)} · Auto ${money(q.auto)} · Cargo desde ${money(q.cargo)}. ${new Date(q.at).toLocaleString('es-BO')}. ${q.preRequest != null ? 'Precio antes de Pedir: ' + money(q.preRequest) + '. ' : ''}No es un costo final.`
+    : '';
+}
+// true mientras el celular está ocupado con una consulta/preparación
+// (bloquea toques manuales y otras consultas desde la página).
+let consulting = false;
+/**
+ * Abre la ruta de un pedido en Yango y guarda la tarifa.
+ *  - mode 'preview': solo cotizar (si autoDetails = true, también preparar)
+ *  - mode 'prepare': cotizar y preparar el formulario
+ * Después recarga los registros, muestra el pedido y el resultado.
+ */
+async function consultOrder(id, mode = 'preview', autoDetails = false) {
+  if (consulting) throw Error('Hay una consulta en curso.');
+  consulting = true;
+  try {
+    if (!active) toggle();
+    msg(
+      'Abriendo ruta ' +
+        id +
+        ' y leyendo tarifas de Envíos' +
+        (autoDetails || mode === 'prepare' ? ' y preparando detalles si procede' : '') +
+        '…'
+    );
+    const r = await (await api('orders/' + mode, { order_id: id, autoDetails })).json();
+    await load();
+    const order = rows.find(x => x.order_id === id);
+    if (order) {
+      await edit(order);
+      const m = JSON.parse(order.metadata);
+      $('routeDetail').textContent =
+        'Recogida: ' +
+        m.from +
+        '\nEntrega: ' +
+        m.to +
+        '\nEstado original: ' +
+        order.source_status +
+        (order.eligible === 0 ? ' · Solo consulta.' : '');
+    }
+    refreshScreen();
+    if (r.prepared) {
+      const t =
+        'Destinatario Yo y ambos mensajes verificados. Precio antes de Pedir: ' +
+        money(r.prepared.price) +
+        '. Revisa direcciones y mensajes. No se solicitó un repartidor.';
+      $('detailsStatus').textContent = t;
+      msg(t);
+    } else if (r.detailsWarning) {
+      $('detailsStatus').textContent = r.detailsWarning;
+      msg(r.detailsWarning);
+    } else
+      msg(
+        r.quote
+          ? 'Ruta ' +
+              id +
+              ' · Envíos en moto ' +
+              money(r.quote.moto) +
+              ' · Cotización guardada. Verifica las direcciones en el mapa. No se solicitó un repartidor.'
+          : r.warning || 'Ruta abierta. No se guardó una nueva tarifa.'
+      );
+  } finally {
+    consulting = false;
+  }
+}
+// ---------------------------------------------------------------------------
+// 6b. COMPARADOR DE PRECIOS (FASE 1) Y ELECCIÓN DEL PROVEEDOR (FASE 2)
+// ---------------------------------------------------------------------------
+
+// La opción "flujo anterior" se recuerda en este navegador.
+$('autoPrepare').checked = localStorage.getItem('autoPrepare') === '1';
+$('autoPrepare').onchange = () => localStorage.setItem('autoPrepare', $('autoPrepare').checked ? '1' : '0');
+
+let compareOrderId = null; // pedido que muestra el comparador
+let compareRow = null; // fila (pedido) del comparador, para recargar sus cotizaciones
+// Servicio de la pestaña activa: 'moto' (Envíos, por defecto) o 'auto'.
+let currentService = 'moto';
+// Cambia en cada dibujo del comparador: una respuesta vieja no tapa una más nueva.
+let quoteViewSeq = 0;
+
+/** Textos para el usuario de cada tipo de precio y estado. */
+const PRICE_TYPES = {
+  real: 'Tarifa real',
+  sugerido: 'Precio sugerido (negociable)',
+  estimado: 'Estimación interna (no es tarifa)'
+};
+const STATUSES = {
+  consultando: 'Consultando…',
+  ok: 'Servicio de entrega',
+  sin_tarifa: 'Sin tarifa confiable',
+  sin_datos: 'Faltan datos',
+  no_disponible: 'No ofrece este servicio',
+  no_implementado: 'Pendiente de integración',
+  detenido: 'No consultado (detenido)',
+  interferencia: 'Celular en uso: no se cotizó',
+  error: 'Error'
+};
+/** Nombre visible de cada proveedor (las filas guardadas solo traen el id). */
+const PROVIDER_NAMES = { yango_api: 'Yango (API)', yango: 'Yango', indrive: 'inDrive', uber: 'Uber', estimacion: 'Estimación interna' };
+const SERVICE_TEXT = {
+  moto: ['Transporte de paquetes en moto', 'Modo predeterminado'],
+  auto: ['Envío en auto', 'Para paquetes grandes · se cotiza solo cuando lo pides']
+};
+const providerName = id => PROVIDER_NAMES[id] || id;
+
+/** "hace 3 min" a partir de segundos. */
+function ago(seconds) {
+  if (seconds == null) return 'ahora';
+  if (seconds < 60) return 'hace ' + seconds + ' s';
+  if (seconds < 3600) return 'hace ' + Math.round(seconds / 60) + ' min';
+  return 'hace ' + Math.round(seconds / 3600) + ' h';
+}
+
+/** Igual que cheapest() del servidor: precio real o sugerido más barato. */
+function cheapestOf(list) {
+  const ok = list.filter(q => q.status === 'ok' && q.price_type !== 'estimado' && q.price_cents != null);
+  ok.sort((a, b) => a.price_cents - b.price_cents);
+  return ok[0]?.provider || null;
+}
+
+/** Marca la pestaña de servicio activa y su descripción. */
+function showServiceTab(service) {
+  currentService = service;
+  $('svcMoto').setAttribute('aria-pressed', String(service === 'moto'));
+  $('svcAuto').setAttribute('aria-pressed', String(service === 'auto'));
+  const [title, sub] = SERVICE_TEXT[service];
+  $('serviceMode').querySelector('strong').textContent = title;
+  $('serviceMode').querySelector('span').textContent = sub;
+}
+
+/**
+ * Dibuja la lista del comparador (una fila por proveedor, como tarjetas).
+ *  - results:  resultados por proveedor del servicio actual
+ *  - cheapest: proveedor más barato (solo precios reales o sugeridos)
+ *  - eligible: si el pedido admite elegir y preparar un envío
+ *  - choice:   última elección guardada de este servicio (o null)
+ */
+function renderCompare(id, results, { cheapest = null, eligible = false, note = '', choice = null } = {}) {
+  quoteViewSeq++;
+  compareOrderId = id;
+  $('comparePanel').hidden = false;
+  $('compareTitle').textContent = 'Comparador de envíos · pedido ' + id;
+  $('compareStatus').textContent =
+    note +
+    (choice
+      ? ' · Elegido: ' + providerName(choice.provider) + ' ' + money(choice.price_cents) +
+        (choice.best_provider && choice.best_provider !== choice.provider
+          ? ' (la mejor opción era ' + providerName(choice.best_provider) + ' ' + money(choice.best_cents) + ')'
+          : '')
+      : '');
+  showOrderExtras(id);
+  showYangoLink(id, results);
+  const list = $('compareRows');
+  list.replaceChildren();
+  // Primero los que tienen precio (del más barato al más caro), luego el resto.
+  const sorted = [...results].sort(
+    (a, b) => (a.price_cents == null) - (b.price_cents == null) || (a.price_cents || 0) - (b.price_cents || 0)
+  );
+  for (const q of sorted) {
+    // La API de Yango sin token no se muestra (solo ocuparía espacio).
+    if (q.status === 'no_configurado') continue;
+    const li = document.createElement('li');
+    li.dataset.provider = q.provider;
+    if (q.provider === cheapest) li.classList.add('best');
+    if (choice?.provider === q.provider) li.classList.add('chosen');
+    if (q.status !== 'ok') li.classList.add('muted');
+    // Columna 1: proveedor, distintivos y estado / tipo de precio / antigüedad.
+    const who = document.createElement('div');
+    who.className = 'who';
+    const name = document.createElement('strong');
+    name.textContent = q.name || providerName(q.provider);
+    const badge = text => {
+      const b = document.createElement('span');
+      b.className = 'badge';
+      b.textContent = text;
+      name.append(b);
+    };
+    if (q.provider === cheapest) badge('Mejor opción');
+    if (choice?.provider === q.provider) badge('Elegido');
+    const sub = document.createElement('span');
+    sub.textContent =
+      (STATUSES[q.status] || q.status) +
+      (q.status === 'ok' && q.price_type !== 'real' ? ' · ' + PRICE_TYPES[q.price_type] : '') +
+      ' · ' + (q.reused ? 'reutilizada, ' : '') + ago(q.age_s) +
+      (q.duration_ms ? ' · ' + (q.duration_ms / 1000).toLocaleString('es-BO', { maximumFractionDigits: 1 }) + ' s' : '');
+    sub.title = q.message || '';
+    who.append(name, sub);
+    if (q.message && q.status === 'ok') {
+      const detail = document.createElement('span');
+      detail.textContent = ' · ' + q.message;
+      sub.append(detail);
+    }
+    // Columna 2: precio.
+    const price = document.createElement('div');
+    price.className = 'price';
+    price.textContent = q.price_cents != null ? money(q.price_cents) : '—';
+    // Columna 3: acciones.
+    const acts = document.createElement('div');
+    acts.className = 'acts';
+    const button = (text, title, onclick, secondary = false) => {
+      const btn = document.createElement('button');
+      btn.textContent = text;
+      if (secondary) btn.className = 'secondary';
+      btn.disabled = !eligible;
+      btn.title = eligible ? title : 'Pedido histórico, asignado o con costo final';
+      btn.onclick = () => onclick(btn);
+      acts.append(btn);
+    };
+    if (q.status === 'ok' && q.price_type !== 'estimado') {
+      button('Elegir', 'Guardar este envío como el elegido', btn => chooseOption(id, q.provider, btn), choice?.provider === q.provider);
+      // Preparar automáticamente: solo Yango moto está validado en el celular.
+      if (q.provider === 'yango' && currentService === 'moto' && choice?.provider === 'yango')
+        button('Preparar en Yango', 'Fase 2: destinatario Yo y mensajes, sin pedir', btn => prepareChosen(id, btn));
+    }
+    li.append(who, price, acts);
+    list.append(li);
+  }
+}
+
+/**
+ * Orden de consulta. Hay un solo celular, así que las apps van una tras otra;
+ * se pide cada grupo por separado para MOSTRAR CADA PRECIO APENAS LLEGA
+ * (Yango ~13 s, luego Uber, luego inDrive) en lugar de esperar a todos.
+ * inDrive va después de Yango porque usa las direcciones que Yango resolvió.
+ */
+const COMPARE_STEPS = {
+  // yango_api (API oficial) responde en ~1 s si hay token; luego el celular.
+  moto: [['yango_api', 'estimacion'], ['yango'], ['uber'], ['indrive']],
+  auto: [['yango_api', 'indrive', 'estimacion'], ['yango'], ['uber']]
+};
+
+/**
+ * "Detener": el operador ya vio un precio que le sirve y no quiere esperar al
+ * resto. No corta a un proveedor a medias (podría dejar una app en una
+ * pantalla intermedia): termina el actual y no consulta los siguientes.
+ */
+let stopCompare = false;
+$('compareStop').onclick = () => {
+  stopCompare = true;
+  $('compareStop').disabled = true;
+  msg('Se detendrá al terminar el proveedor actual.');
+};
+
+/** FASE 1: cotizar el pedido en todos los proveedores (servicio de la pestaña activa). */
+async function compareOrder(id, service = currentService) {
+  if (consulting) throw Error('Hay una consulta en curso.');
+  consulting = true;
+  stopCompare = false;
+  $('compareStop').hidden = false;
+  $('compareStop').disabled = false;
+  try {
+    if (!active) toggle();
+    showServiceTab(service);
+    $('comparePanel').hidden = false;
+    msg('Comparando precios del pedido ' + id + '. No se solicita ningún repartidor.');
+    // Filas "Consultando…" para todos; se reemplazan a medida que llegan.
+    const steps = COMPARE_STEPS[service];
+    const byProvider = new Map(
+      steps.flat().map(p => [p, { provider: p, status: 'consultando', price_type: 'real', price_cents: null }])
+    );
+    let d = null;
+    const t0 = Date.now();
+    const draw = note => {
+      const list = [...byProvider.values()];
+      renderCompare(id, list, { cheapest: cheapestOf(list), eligible: d?.eligible ?? false, note });
+    };
+    draw('Consultando envío en ' + service + ' del pedido ' + id + '…');
+    for (const [i, providers] of steps.entries()) {
+      if (stopCompare && d) {
+        // Los que faltan quedan marcados como no consultados.
+        for (const p of steps.slice(i).flat())
+          byProvider.set(p, { provider: p, status: 'detenido', price_type: 'real', price_cents: null, message: 'Detenido por el operador.' });
+        break;
+      }
+      d = await (await api('quotes/compare', { order_id: id, service, providers })).json();
+      for (const q of d.results) byProvider.set(q.provider, q);
+      const pending = steps.slice(i + 1).flat().map(providerName);
+      draw(
+        pending.length
+          ? 'Consultando ' + pending.join(', ') + '… (' + Math.round((Date.now() - t0) / 1000) + ' s)'
+          : 'Listo en ' + Math.round((Date.now() - t0) / 1000) + ' s.'
+      );
+    }
+    await load();
+    const order = rows.find(x => x.order_id === id);
+    compareRow = order || compareRow;
+    if (order) edit(order);
+    const list = [...byProvider.values()];
+    const cheapest = cheapestOf(list);
+    renderCompare(id, list, {
+      cheapest,
+      eligible: d.eligible,
+      note:
+        (d.eligible
+          ? 'Elige el proveedor con el que quieres enviar; la elección queda guardada.'
+          : 'Solo consulta: ' + (d.reasons.join('; ') || 'pedido no pendiente') + '. No se preparará un envío.') +
+        ' (' + Math.round((Date.now() - t0) / 1000) + ' s)'
+    });
+    refreshScreen();
+    const best = list.find(q => q.provider === cheapest);
+    msg(best ? 'Mejor opción: ' + providerName(best.provider) + ' ' + money(best.price_cents) + '.' : 'Comparación terminada sin precios reales.');
+  } finally {
+    consulting = false;
+    $('compareStop').hidden = true;
+  }
+}
+
+// --- Estado del envío e historial del pedido (v0.4.2) -----------------------
+
+/** Fecha y hora de Bolivia, p. ej. "16/12/2026, 08:41:05". */
+const boliviaTime = iso =>
+  new Date(iso).toLocaleString('es-BO', { timeZone: 'America/La_Paz', hour12: false });
+
+/** Muestra los botones de estado y el historial del pedido id. */
+async function showOrderExtras(id) {
+  const r = rows.find(x => x.order_id === id);
+  $('statusActions').hidden = !r;
+  if (r) $('shipmentStatus').textContent = 'Estado: ' + r.status;
+  try {
+    const d = await (await api('orders/log?order_id=' + encodeURIComponent(id))).json();
+    if (id !== compareOrderId) return; // ya se muestra otro pedido
+    const list = $('logList');
+    list.replaceChildren();
+    for (const e of d.log) {
+      const li = document.createElement('li');
+      li.className = 'ev-' + e.event;
+      const t = document.createElement('time');
+      t.dateTime = e.at;
+      t.textContent = boliviaTime(e.at);
+      li.append(t, ' ' + e.event.replace('_', ' ') + (e.detail ? ': ' + e.detail : ''));
+      list.append(li);
+    }
+    $('logBox').querySelector('summary').textContent = 'Historial del pedido (' + d.log.length + ')';
+  } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// ENLACE / QR DE YANGO
+// ---------------------------------------------------------------------------
+//  El enlace https://yango.go.link/route?... es el mismo que Motoclick pone en
+//  su QR. El celular por USB no lo escanea: el servidor lo abre directo (más
+//  rápido). Aquí se muestra para escanearlo con otro celular o copiarlo, junto
+//  con la ruta que resolvió Yango (la que luego usa inDrive).
+
+let yangoUrl = null; // enlace del pedido que muestra el comparador
+
+/** Ruta { from, to } que leyó Yango en la cotización (o null). */
+function yangoRouteOf(results) {
+  const y = results.find(q => q.provider === 'yango' && q.status === 'ok');
+  return y?.extra?.route || y?.details?.extra?.route || null;
+}
+
+function showYangoLink(id, results) {
+  const r = rows.find(x => x.order_id === id);
+  let meta = null;
+  try {
+    meta = r?.metadata ? JSON.parse(r.metadata) : null;
+  } catch {}
+  const changed = yangoUrl !== (meta?.url || null);
+  yangoUrl = meta?.url || null;
+  $('yangoLink').hidden = !yangoUrl;
+  if (!yangoUrl) return;
+  if (changed) {
+    $('qrBox').hidden = true; // otro pedido: ocultar el QR anterior
+    $('showQr').textContent = 'Ver QR de Yango';
+  }
+  const route = yangoRouteOf(results);
+  $('yangoRoute').textContent = route
+    ? 'Ruta según Yango: ' + (route.from || '¿origen?') + ' → ' + (route.to || '¿destino?')
+    : 'Ruta según Yango: se mostrará al terminar la cotización de Yango.';
+}
+
+$('showQr').onclick = () => {
+  const box = $('qrBox');
+  if (!box.hidden) {
+    box.hidden = true;
+    $('showQr').textContent = 'Ver QR de Yango';
+    return;
+  }
+  try {
+    // El SVG solo contiene números (coordenadas de los cuadros): seguro como HTML.
+    box.innerHTML = QR.svg(yangoUrl, { escala: 4 });
+    box.hidden = false;
+    $('showQr').textContent = 'Ocultar QR';
+  } catch (e) {
+    msg('No se pudo generar el QR: ' + e.message);
+  }
+};
+
+$('copyLink').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(yangoUrl);
+    msg('Enlace de Yango copiado.');
+  } catch {
+    msg('No se pudo copiar; el enlace es: ' + yangoUrl);
+  }
+};
+
+/** Cambia el estado del envío (botones "Ya pedí", "Repartidor asignado"…). */
+async function setShipmentStatus(status, note) {
+  if (!compareOrderId) return;
+  try {
+    await api('orders/status', { order_id: compareOrderId, status, note });
+    await load();
+    msg('Pedido ' + compareOrderId + ': ' + status + '.');
+    showOrderExtras(compareOrderId);
+  } catch (e) {
+    msg(e.message);
+  }
+}
+$('markRequested').onclick = () => {
+  if (confirm('¿Ya pulsaste Pedir en la app? Desde ahora se cuenta el tiempo: si en 5 min no hay repartidor, el pedido pasa a revisión.'))
+    setShipmentStatus('Solicitado');
+};
+$('markOnWay').onclick = () => setShipmentStatus('En camino');
+$('markDelivered').onclick = () => setShipmentStatus('Entregado');
+
+/** Guarda la elección del operador (proveedor del servicio actual) en la base de datos. */
+async function chooseOption(id, provider, btn) {
+  btn.disabled = true;
+  try {
+    const d = await (await api('quotes/choose', { order_id: id, provider, service: currentService })).json();
+    msg(
+      'Elección guardada: ' + providerName(provider) + ' (' + currentService + ') ' + money(d.choice.price_cents) +
+        (provider === 'yango' && currentService === 'moto'
+          ? '. Puedes preparar el envío en Yango.'
+          : '. Solicítalo en la app de ' + providerName(provider) + '; no se pidió nada.')
+    );
+    if (compareRow) await showSavedQuotes(compareRow);
+  } catch (e) {
+    msg(e.message);
+    btn.disabled = false;
+  }
+}
+
+/** FASE 2: preparar el envío elegido en Yango (moto). */
+async function prepareChosen(id, btn) {
+  if (
+    !confirm(
+      'Verifica que el pedido ' + id + ' sigue pendiente y sin otro repartidor. ' +
+        '¿Preparar el envío en Yango (destinatario Yo y mensajes) sin pedir el repartidor?'
+    )
+  )
+    return;
+  btn.disabled = true;
+  try {
+    await consultOrder(id, 'prepare'); // al terminar, edit() muestra las cotizaciones actualizadas
+  } catch (e) {
+    msg(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/** Muestra en el comparador las últimas cotizaciones guardadas del pedido r (servicio actual). */
+async function showSavedQuotes(r) {
+  if (!r?.metadata) {
+    $('comparePanel').hidden = true;
+    return;
+  }
+  compareRow = r;
+  const seq = ++quoteViewSeq;
+  try {
+    const d = await (
+      await api('quotes?order_id=' + encodeURIComponent(r.order_id) + '&service=' + currentService)
+    ).json();
+    if (seq !== quoteViewSeq) return; // ya se dibujó algo más reciente
+    const eligible = r.eligible === 1 && ['Pendiente', 'Cotizado'].includes(r.status) && r.final_cents == null;
+    if (!d.latest.length) {
+      // Sin cotizaciones de este servicio: en moto se oculta; en auto se invita a cotizar.
+      if (currentService === 'moto') $('comparePanel').hidden = true;
+      else renderCompare(r.order_id, [], { eligible, note: 'Sin cotización en auto. Pulsa "Cotizar de nuevo".' });
+      return;
+    }
+    renderCompare(r.order_id, d.latest, {
+      eligible,
+      choice: d.choice,
+      cheapest: cheapestOf(d.latest),
+      note: 'Últimas cotizaciones guardadas. Pulsa "Cotizar de nuevo" para actualizar.'
+    });
+  } catch (e) {
+    $('compareStatus').textContent = e.message;
+  }
+}
+
+$('compareAgain').onclick = async () => {
+  if (!compareOrderId) return;
+  try {
+    await compareOrder(compareOrderId);
+  } catch (e) {
+    msg(e.message);
+  }
+};
+// Pestañas de servicio. "Envíos en auto" solo cotiza al abrirla si aún no
+// hay precios de auto (y si la moto se cotizó hace poco, Yango responde al instante).
+$('svcMoto').onclick = () => {
+  showServiceTab('moto');
+  if (compareRow) showSavedQuotes(compareRow);
+};
+$('svcAuto').onclick = async () => {
+  showServiceTab('auto');
+  if (!compareOrderId) return;
+  try {
+    const d = await (await api('quotes?order_id=' + encodeURIComponent(compareOrderId) + '&service=auto')).json();
+    if (d.latest.length && compareRow) await showSavedQuotes(compareRow);
+    else await compareOrder(compareOrderId, 'auto');
+  } catch (e) {
+    msg(e.message);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// 6c. AVISOS: CAMBIOS DE ESTADO DEL REPARTIDOR
+// ---------------------------------------------------------------------------
+// Cada 5 s se pregunta al servidor qué cambió desde el último evento visto.
+// Todos los paneles abiertos reciben el aviso, así lo ve el operador que esté
+// de turno. Avisa con: tarjeta en pantalla + sonido + notificación de Windows
+// (si el operador la permitió con el botón "Activar avisos").
+
+let lastEventId = null; // último evento conocido (null = aún no se consultó)
+
+/** Pitido corto con la tarjeta de sonido (sin archivos de audio). */
+function beep() {
+  try {
+    const ctx = new AudioContext();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.frequency.value = 880;
+    gain.gain.value = 0.15;
+    osc.connect(gain).connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.25);
+  } catch {}
+}
+
+/** Muestra un aviso: tarjeta en pantalla (10 s) y notificación del sistema. */
+function notifyStatus(e) {
+  const review = e.to_status === 'En revisión';
+  const title = review
+    ? 'Pedido ' + e.order_id + ': no se encontró repartidor. En revisión'
+    : 'Pedido ' + e.order_id + ': ' + e.to_status;
+  const body = (e.from_status ? 'Antes: ' + e.from_status + ' · ' : '') + [e.customer, e.branch].filter(Boolean).join(' · ');
+  const card = document.createElement('div');
+  card.className = 'toast' + (e.to_status === 'Cancelado' ? ' cancelado' : review ? ' revision' : '');
+  card.textContent = title;
+  const small = document.createElement('small');
+  small.textContent = body;
+  card.append(small);
+  card.onclick = () => card.remove();
+  $('toasts').append(card);
+  // Los avisos de revisión se quedan hasta que el operador los toque.
+  if (!review) setTimeout(() => card.remove(), 10000);
+  beep();
+  if ('Notification' in window && Notification.permission === 'granted')
+    new Notification(title, { body, tag: 'pedido-' + e.order_id + '-' + e.id });
+}
+
+/** Consulta los cambios nuevos y avisa de cada uno. */
+async function pollNotifications() {
+  try {
+    const q = lastEventId == null ? '' : '?after=' + lastEventId;
+    const d = await (await api('notifications' + q)).json();
+    if (lastEventId != null) d.items.forEach(notifyStatus);
+    // Si hubo más de 50 cambios, se continúa desde el último aviso mostrado.
+    lastEventId = d.items.length === 50 ? d.items[49].id : d.last_id;
+    if (d.items.length) {
+      load().catch(() => {});
+      if (compareOrderId && d.items.some(e => e.order_id === compareOrderId)) showOrderExtras(compareOrderId);
+    }
+  } catch {}
+}
+
+/** Texto del botón según el permiso de notificaciones del navegador. */
+function notifyButton() {
+  const p = 'Notification' in window ? Notification.permission : 'denied';
+  $('notifyToggle').textContent = p === 'granted' ? '🔔 Avisos activos' : '🔔 Activar avisos';
+  $('notifyToggle').disabled = p === 'granted';
+}
+$('notifyToggle').onclick = async () => {
+  if (!('Notification' in window)) return msg('Este navegador no admite notificaciones; los avisos se verán en pantalla.');
+  await Notification.requestPermission();
+  notifyButton();
+  if (Notification.permission === 'granted') notifyStatus({ id: 0, order_id: 'prueba', to_status: 'avisos activados' });
+};
+notifyButton();
+pollNotifications();
+setInterval(pollNotifications, 5000);
+
+/** Lista los pedidos recién importados, cada uno con su botón "Comparar precios". */
+function renderImported(result) {
+  const area = $('importedList');
+  area.replaceChildren();
+  const stale = new Set(result.staleIds || []);
+  for (const id of new Set([...result.orderIds, ...stale])) {
+    const r = rows.find(x => x.order_id === id);
+    if (!r) continue;
+    const m = r.metadata ? JSON.parse(r.metadata) : {};
+    const row = document.createElement('div');
+    row.className = 'imported-row';
+    const info = document.createElement('span');
+    info.textContent =
+      '#' +
+      id +
+      ' · ' +
+      r.branch +
+      ' · ' +
+      km(r.distance_m) +
+      ' · ' +
+      (r.source_status || 'Sin estado') +
+      ' · ' +
+      (r.eligible === 1 ? 'Preparación si sigue pendiente' : 'Solo consulta') +
+      (stale.has(id) ? ' · Se conserva la versión más reciente' : '');
+    const btn = document.createElement('button');
+    btn.className = 'secondary';
+    btn.textContent = 'Comparar precios';
+    btn.onclick = async () => {
+      if (consulting) return;
+      btn.disabled = true;
+      try {
+        await compareOrder(id, 'moto');
+      } catch (e) {
+        msg(e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    // Casilla para enviar varios a la vez (solo pedidos elegibles).
+    const pick = document.createElement('input');
+    pick.type = 'checkbox';
+    pick.className = 'pick';
+    pick.value = id;
+    pick.disabled = r.eligible !== 1;
+    pick.title = r.eligible === 1 ? 'Seleccionar para enviar varios a la vez' : 'Solo consulta';
+    // Estado del envío por la API (si se envió por ahí).
+    const apiState = document.createElement('small');
+    apiState.className = 'api-state';
+    apiState.dataset.id = id;
+    row.append(pick, info, apiState, btn);
+    area.append(row);
+  }
+  // Barra de acciones para varios pedidos.
+  const eligibleIds = [...new Set([...result.orderIds, ...stale])].filter(id => rows.find(x => x.order_id === id)?.eligible === 1);
+  if (eligibleIds.length > 1 || apiStatus?.sending) {
+    const bar = document.createElement('div');
+    bar.className = 'actions';
+    const all = document.createElement('button');
+    all.className = 'secondary';
+    all.textContent = 'Comparar todos (' + eligibleIds.length + ')';
+    all.onclick = () => compareMany(eligibleIds, all);
+    bar.append(all);
+    if (apiStatus?.sending) {
+      const send = document.createElement('button');
+      send.textContent = 'Enviar seleccionados por Yango API (máx. 4)';
+      send.onclick = () => sendByApi(send);
+      bar.append(send);
+    }
+    area.append(bar);
+  }
+  refreshApiStates();
+}
+
+// ---------------------------------------------------------------------------
+// 6d. VARIOS PEDIDOS A LA VEZ
+// ---------------------------------------------------------------------------
+
+/** Estado de la API de Yango (token y envío habilitado). Se consulta al abrir. */
+let apiStatus = null;
+api('yango-api/status')
+  .then(r => r.json())
+  .then(d => (apiStatus = d))
+  .catch(() => {});
+
+/**
+ * Compara varios pedidos, uno tras otro (un solo celular). Si la API de Yango
+ * está configurada, su precio llega al instante en cada uno.
+ */
+async function compareMany(ids, btn) {
+  btn.disabled = true;
+  try {
+    for (const [i, id] of ids.entries()) {
+      msg('Comparando ' + (i + 1) + ' de ' + ids.length + ': pedido ' + id + '…');
+      await compareOrder(id, 'moto');
+    }
+    msg('Listo: ' + ids.length + ' pedidos comparados. Revisa cada uno en el comparador.');
+  } catch (e) {
+    msg(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/**
+ * Envía hasta 4 pedidos por la API de Yango Delivery:
+ *  1. crea los pedidos (sin confirmar) y muestra el precio de cada uno;
+ *  2. SOLO si el operador confirma, Yango busca repartidor para todos.
+ */
+async function sendByApi(btn) {
+  const ids = [...document.querySelectorAll('#importedList .pick:checked')].map(x => x.value);
+  if (!ids.length || ids.length > 4) return msg('Selecciona entre 1 y 4 pedidos.');
+  if (!confirm('Verifica que los pedidos ' + ids.join(', ') + ' siguen pendientes y sin repartidor. ¿Crear los envíos en Yango (todavía sin confirmar)?'))
+    return;
+  btn.disabled = true;
+  try {
+    msg('Creando ' + ids.length + ' envíos en Yango…');
+    const created = (await (await api('yango-api/create', { order_ids: ids, service: 'moto' })).json()).results;
+    const ready = created.filter(r => r.ok && r.status === 'ready_for_approval');
+    const lines = created.map(r =>
+      r.ok ? '#' + r.order_id + ': ' + (r.price_cents != null ? money(r.price_cents) : 'sin precio') + ' (' + r.status + ')' : '#' + r.order_id + ': ERROR ' + r.error
+    );
+    refreshApiStates();
+    if (!ready.length) return msg('Ningún envío quedó listo para confirmar. ' + lines.join(' · '));
+    const total = ready.reduce((s, r) => s + (r.price_cents || 0), 0);
+    if (!confirm('Precios ofrecidos por Yango:\n' + lines.join('\n') + '\n\nTotal ' + money(total) + '. ¿CONFIRMAR ' + ready.length + ' envío(s)? Yango buscará repartidor.'))
+      return msg('Envíos creados pero NO confirmados. La oferta vence en ~10 min.');
+    const acc = (await (await api('yango-api/accept', { order_ids: ready.map(r => r.order_id) })).json()).results;
+    msg(acc.map(r => '#' + r.order_id + ': ' + (r.ok ? 'buscando repartidor' : 'ERROR ' + r.error)).join(' · '));
+    await load();
+    refreshApiStates();
+  } catch (e) {
+    msg(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/** Muestra junto a cada pedido importado el estado de su envío por API. */
+async function refreshApiStates() {
+  const tags = [...document.querySelectorAll('#importedList .api-state')];
+  if (!tags.length || !apiStatus?.configured) return;
+  try {
+    const d = await (await api('yango-api/claims?ids=' + encodeURIComponent(tags.map(t => t.dataset.id).join(',')))).json();
+    for (const t of tags) {
+      const c = d.claims[t.dataset.id];
+      t.textContent = c ? 'Yango API: ' + c.text + (c.courier ? ' · ' + c.courier : '') : '';
+    }
+  } catch {}
+}
+setInterval(refreshApiStates, 20000);
+/**
+ * Botón "Importar y preparar" (o Enter en el cuadro de texto):
+ *  1. Envía el JSON al servidor y muestra el resumen (importados, errores…).
+ *  2. Si era UN solo pedido, lo abre en Yango automáticamente y, si es
+ *     elegible, prepara también el formulario.
+ *  3. Si era un lote, solo se guarda; cada pedido se consulta desde la lista.
+ */
+async function importAndOpen() {
+  const b = $('importOrders');
+  if (b.disabled || consulting) return;
+  b.disabled = true;
+  $('importResult').textContent = 'Procesando JSON…';
+  $('importedList').replaceChildren();
+  try {
+    const r = await (await api('orders/import', { text: $('importText').value })).json();
+    $('importResult').textContent =
+      `Importados: ${r.imported} | Actualizados: ${r.updated} | Sin cambios: ${r.duplicates} | Versiones antiguas omitidas: ${r.stale} | Errores: ${r.errors.length}` +
+      r.errors
+        .map(x => '\nPedido ' + x.index + (x.id ? ' (#' + x.id + ')' : '') + ': ' + x.error)
+        .join('') +
+      (r.conflicts?.length
+        ? '\nIDs de registros manuales no sobrescritos: ' + r.conflicts.join(', ')
+        : '');
+    await load();
+    renderImported(r);
+    if (
+      r.orderIds.length === 1 &&
+      r.errors.length === 0 &&
+      r.stale === 0 &&
+      r.imported + r.updated + r.duplicates === 1
+    ) {
+      const order = rows.find(x => x.order_id === r.orderIds[0]);
+      if (order) {
+        await edit(order);
+        const m = JSON.parse(order.metadata);
+        $('routeDetail').textContent =
+          'Recogida: ' +
+          m.from +
+          '\nEntrega: ' +
+          m.to +
+          '\nEstado original: ' +
+          order.source_status +
+          (order.eligible === 0 ? ' · Solo consulta. ' + (m.reasons || []).join('; ') : '');
+        if ($('autoPrepare').checked)
+          await consultOrder(order.order_id, 'preview', order.eligible === 1); // flujo anterior
+        else await compareOrder(order.order_id, 'moto'); // fase 1: comparar precios
+        if (order.eligible === 0)
+          $('importResult').textContent +=
+            ' · Pedido histórico: cotización solamente. ' + (m.reasons || []).join('; ');
+      }
+    } else if (r.orderIds.length > 1) {
+      $('importResult').textContent +=
+        ' · Lote guardado; consulta cada tarifa desde la lista de importación.';
+    }
+  } catch (e) {
+    msg(e.message);
+    $('importResult').textContent += ' · ' + e.message;
+  } finally {
+    b.disabled = false;
+  }
+}
+$('importOrders').onclick = importAndOpen;
+// Enter importa; Shift+Enter inserta un salto de línea.
+$('importText').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+  e.preventDefault();
+  importAndOpen();
+});
+
+// ---------------------------------------------------------------------------
+// 7. PANEL "PREPARAR DETALLES DEL ENVÍO"
+// ---------------------------------------------------------------------------
+let detailOrder = null, // pedido cuyo panel de detalles está abierto
+  detailSeq = 0; // cambia al cambiar de pedido, para ignorar respuestas viejas
+/** Oculta el panel de detalles. */
+function clearDetails() {
+  detailSeq++;
+  detailOrder = null;
+  $('detailsPanel').hidden = true;
+}
+/**
+ * Abre el panel para el pedido importado r: carga sus mensajes y las
+ * plantillas de su sucursal, y habilita "Reintentar preparación" solo si es elegible.
+ */
+async function loadDetails(r) {
+  clearDetails();
+  if (!r.metadata) return;
+  const seq = detailSeq;
+  detailOrder = r;
+  $('detailsPanel').hidden = false;
+  for (const k of ['pickup', 'delivery']) {
+    $(k + 'Message').value = '';
+    $(k + 'Template').value = '';
+  }
+  $('prepareDetails').disabled = true;
+  $('saveDraft').disabled = true;
+  $('saveTemplate').disabled = true;
+  $('regenerate').disabled = true;
+  $('detailsStatus').textContent = 'Cargando instrucciones…';
+  try {
+    const d = await (await api('details/draft', { order_id: r.order_id })).json();
+    if (seq !== detailSeq) return;
+    for (const k of ['pickup', 'delivery']) {
+      $(k + 'Message').value = d.messages[k];
+      $(k + 'Template').value = d.templates[k];
+    }
+    $('saveDraft').disabled = false;
+    $('saveTemplate').disabled = false;
+    $('regenerate').disabled = false;
+    $('prepareDetails').disabled = !d.eligible || r.final_cents != null;
+    $('detailsStatus').textContent = d.eligible
+      ? 'Revisa el mensaje antes de preparar.'
+      : 'Solo consulta. ' +
+        (JSON.parse(r.metadata).reasons || []).join('; ') +
+        ' No se preparará otro envío.';
+  } catch (e) {
+    if (seq === detailSeq) $('detailsStatus').textContent = e.message;
+  }
+}
+/** Botón "Regenerar mensaje": rellena los mensajes a partir de las plantillas. */
+function gen() {
+  if (!detailOrder) return;
+  const r = detailOrder,
+    v = {
+      sucursal: r.branch || r.order_name,
+      cliente: r.customer,
+      telefono: r.phone,
+      orden: r.order_id
+    };
+  for (const k of ['pickup', 'delivery'])
+    $(k + 'Message').value = $(k + 'Template').value.replace(
+      /\{(sucursal|cliente|telefono|orden)\}/g,
+      (_, k) => v[k]
+    );
+}
+$('regenerate').onclick = gen;
+/** Lee los dos cuadros de recogida/entrega: readPair('Message') o readPair('Template'). */
+const readPair = s => ({ pickup: $('pickup' + s).value, delivery: $('delivery' + s).value });
+/** Guarda el mensaje del pedido; si template = true, guarda también la plantilla de la sucursal. */
+async function saveDetails(template) {
+  if (!detailOrder || consulting) return;
+  const seq = detailSeq,
+    id = detailOrder.order_id;
+  try {
+    await api('details/save', {
+      order_id: id,
+      messages: readPair('Message'),
+      ...(template ? { templates: readPair('Template') } : {})
+    });
+    if (seq === detailSeq)
+      $('detailsStatus').textContent = template
+        ? 'Plantilla guardada para esta sucursal.'
+        : 'Mensaje guardado.';
+  } catch (e) {
+    if (seq === detailSeq) $('detailsStatus').textContent = e.message;
+  }
+}
+$('saveDraft').onclick = () => saveDetails(false);
+$('saveTemplate').onclick = () => saveDetails(true);
+/**
+ * Botón "Reintentar preparación": pide confirmación, vuelve a abrir la ruta y
+ * rellena el formulario de Yango con los mensajes editados. No pulsa Pedir.
+ */
+$('prepareDetails').onclick = async () => {
+  if (consulting || !detailOrder) return;
+  const r = detailOrder,
+    id = r.order_id,
+    seq = detailSeq,
+    messages = readPair('Message');
+  if (!messages.pickup.trim() || !messages.delivery.trim()) return;
+  if (
+    !confirm(
+      'Verifica que el pedido ' +
+        id +
+        ' sigue sin otro repartidor. Se abrirá la ruta y se preparará el formulario, sin solicitar envío. ¿Continuar?'
+    )
+  )
+    return;
+  consulting = true;
+  $('prepareDetails').disabled = true;
+  try {
+    if (!active) toggle();
+    msg('Preparando destinatario Yo e instrucciones…');
+    const d = await (await api('details/prepare', { order_id: id, messages })).json();
+    await load();
+    const current = rows.find(x => x.order_id === id);
+    if (current && seq === detailSeq) {
+      form.elements.quote.value = current.quote_cents == null ? '' : current.quote_cents / 100;
+      showQuote(current);
+      $('detailsStatus').textContent =
+        'Destinatario Yo y ambos mensajes verificados. ' +
+        (d.price != null
+          ? 'Precio antes de Pedir: ' + money(d.price) + '. '
+          : 'No se pudo leer el precio final de preparación. ') +
+        (d.typed.pickup !== messages.pickup || d.typed.delivery !== messages.delivery
+          ? 'Texto escrito con normalización de caracteres. '
+          : '') +
+        'Revisa Android antes de confirmar.';
+    }
+    msg('Detalles preparados. No se solicitó ningún repartidor.');
+  } catch (e) {
+    msg(e.message);
+    if (seq === detailSeq) $('detailsStatus').textContent = e.message;
+  } finally {
+    consulting = false;
+    if (seq === detailSeq) $('prepareDetails').disabled = false;
+    refreshScreen();
+  }
+};

@@ -1,0 +1,522 @@
+/* ==========================================================================
+   ESTILOS DEL PANEL (public/style.css)
+   ========================================================================== */
+
+/* --- Colores y variables generales --- */
+:root {
+  font-family:
+    Segoe UI,
+    system-ui,
+    sans-serif;
+  color: #182329;
+  background: #f2f3f3;
+  font-size: 15px;
+  --red: #d83b2d;
+  --border: #dce1e2;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+/* --- Encabezado y tipografía --- */
+header {
+  background: #19272d;
+  color: white;
+  padding: 28px max(24px, calc((100% - 1200px) / 2));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+h1 {
+  font-size: 32px;
+  margin: 5px 0;
+}
+h2 {
+  font-size: 20px;
+  margin: 4px 0 14px;
+}
+header p {
+  color: #cbd3d6;
+  margin: 0;
+}
+.eyebrow,
+small {
+  font-size: 11px;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+  font-weight: 700;
+  color: #67767c;
+}
+header .eyebrow {
+  color: #a7c2c8;
+}
+.pill {
+  padding: 9px 14px;
+  border: 1px solid #79898d;
+  border-radius: 30px;
+  white-space: nowrap;
+  font-size: 13px;
+}
+/* --- Estructura: contenedor, paneles y columnas --- */
+main {
+  max-width: 1248px;
+  padding: 24px;
+  margin: auto;
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+  margin-bottom: 18px;
+}
+.metrics article,
+.panel {
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 20px;
+}
+.metrics strong {
+  display: block;
+  margin-top: 8px;
+  font-size: 26px;
+  font-variant-numeric: tabular-nums;
+}
+.layout {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 18px;
+  align-items: start;
+}
+.sectionhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+/* --- Formularios: campos, etiquetas y cuadros de texto --- */
+.fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+.wide {
+  grid-column: 1/-1;
+}
+label {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+input,
+select,
+textarea {
+  display: block;
+  margin-top: 6px;
+  width: 100%;
+  padding: 10px;
+  border: 1px solid #b8c1c5;
+  background: #fff;
+  border-radius: 7px;
+  font: inherit;
+  color: inherit;
+}
+input:focus,
+select:focus,
+textarea:focus {
+  outline: 2px solid #65878e;
+  outline-offset: 1px;
+}
+/* --- Botones --- */
+button {
+  background: var(--red);
+  color: white;
+  border: 1px solid var(--red);
+  border-radius: 8px;
+  padding: 10px 14px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+button.secondary {
+  background: white;
+  color: #263b43;
+  border-color: #bfc9cc;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* --- Textos de ayuda, separadores y filas de botones --- */
+.hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #617177;
+}
+.line {
+  border-top: 1px solid var(--border);
+  margin: 22px 0;
+}
+.actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+/* --- Visor del celular --- */
+#screenbox {
+  background: #182329;
+  border-radius: 12px;
+  min-height: 300px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  color: white;
+}
+#screen {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 650px;
+  touch-action: none;
+  user-select: none;
+  cursor: crosshair;
+}
+#screen[hidden] {
+  display: none;
+}
+/* --- Cierres e historial: tabla de registros --- */
+.history {
+  margin-top: 18px;
+}
+.scroll {
+  overflow: auto;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: left;
+  font-size: 13px;
+}
+th,
+td {
+  padding: 12px 9px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+th {
+  color: #66767e;
+  font-size: 12px;
+}
+td button {
+  font-size: 12px;
+  padding: 6px 10px;
+}
+/* --- Mensaje de estado y pie de página --- */
+#message {
+  position: sticky;
+  bottom: 10px;
+  background: #19272d;
+  color: #fff;
+  border-radius: 8px;
+  padding: 12px;
+  white-space: pre-wrap;
+}
+#message:empty {
+  display: none;
+}
+footer {
+  text-align: center;
+  padding: 18px;
+  color: #66767e;
+  font-size: 12px;
+}
+/* --- Pantallas pequeñas (menos de 780 px): una sola columna --- */
+@media (max-width: 780px) {
+  header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .layout {
+    grid-template-columns: 1fr;
+  }
+  .metrics strong {
+    font-size: 19px;
+  }
+  .metrics article {
+    padding: 12px;
+  }
+  main {
+    padding: 12px;
+  }
+  .fields {
+    gap: 10px;
+  }
+}
+@media (max-width: 440px) {
+  .fields {
+    grid-template-columns: 1fr;
+  }
+  .metrics {
+    grid-template-columns: 1fr;
+  }
+}
+
+.importer {
+  margin-bottom: 18px;
+}
+.importer label + label {
+  margin-top: 10px;
+}
+#importResult,
+#routeDetail {
+  white-space: pre-wrap;
+}
+.importer textarea {
+  font-family: monospace;
+}
+td button {
+  margin-bottom: 4px;
+}
+
+[hidden] {
+  display: none !important;
+}
+.tabs {
+  margin: 0 0 18px;
+}
+.report-filters {
+  margin-top: 18px;
+}
+.report-metrics {
+  margin-top: 20px;
+}
+.report-metrics strong {
+  font-size: clamp(17px, 2.2vw, 26px);
+}
+.report-metrics article {
+  background: transparent;
+}
+.tabs button[aria-pressed='true'] {
+  font-weight: 700;
+}
+
+.imported-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.imported-row button {
+  flex-shrink: 0;
+}
+
+/* --- Comparador de precios (v0.4.0) --- */
+.check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-weight: 400;
+}
+.check input {
+  width: auto;
+}
+.best {
+  font-weight: 700;
+}
+.badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 0.75em;
+  background: #e6f6ec;
+  color: #1d6b3a;
+}
+.muted {
+  opacity: 0.65;
+}
+
+/* --- Comparador en lista, estilo tarjetas (v0.4.1) --- */
+.header-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.service-tabs {
+  display: flex;
+  gap: 6px;
+  margin: 4px 0 12px;
+}
+.service-tabs button {
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--border);
+}
+.service-tabs button[aria-pressed='true'] {
+  background: #19272d;
+  color: white;
+  font-weight: 700;
+}
+.service-mode {
+  margin: 0 0 8px;
+}
+.service-mode span {
+  font-size: 13px;
+  opacity: 0.7;
+}
+.offers {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.offers li {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 4px;
+  border-top: 1px solid var(--border);
+}
+.offers .who strong {
+  display: block;
+  font-size: 16px;
+}
+.offers .who span {
+  font-size: 13px;
+  opacity: 0.75;
+}
+.offers .price {
+  font-size: 20px;
+  font-weight: 700;
+  text-align: right;
+  white-space: nowrap;
+}
+.offers .acts {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.offers li.best {
+  background: #f3fbf6;
+}
+.offers li.chosen {
+  outline: 2px solid #1d6b3a;
+  outline-offset: -2px;
+}
+/* Color de cada proveedor (franja a la izquierda) */
+.offers li[data-provider='yango'] .who strong::before,
+.offers li[data-provider='indrive'] .who strong::before,
+.offers li[data-provider='uber'] .who strong::before,
+.offers li[data-provider='estimacion'] .who strong::before {
+  content: '';
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: 8px;
+  background: #8a9599;
+}
+.offers li[data-provider='yango'] .who strong::before {
+  background: #e3362b;
+}
+.offers li[data-provider='indrive'] .who strong::before {
+  background: #7ac143;
+}
+.offers li[data-provider='uber'] .who strong::before {
+  background: #111;
+}
+/* --- Avisos en pantalla --- */
+.toasts {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  display: grid;
+  gap: 8px;
+  z-index: 50;
+  max-width: min(380px, 90vw);
+}
+.toast {
+  background: #19272d;
+  color: white;
+  padding: 12px 14px;
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+  border-left: 5px solid #7ac143;
+  cursor: pointer;
+}
+.toast.cancelado {
+  border-left-color: var(--red);
+}
+.toast small {
+  display: block;
+  opacity: 0.75;
+  margin-top: 2px;
+}
+
+/* --- Historial del pedido (v0.4.2) --- */
+.order-log {
+  margin: 8px 0 0;
+  padding-left: 0;
+  list-style: none;
+  font-size: 13px;
+  max-height: 260px;
+  overflow: auto;
+}
+.order-log li {
+  padding: 4px 0;
+  border-top: 1px solid var(--border);
+}
+.order-log time {
+  display: inline-block;
+  min-width: 150px;
+  opacity: 0.7;
+}
+.order-log .ev-sin_repartidor,
+.order-log .ev-error {
+  color: var(--red);
+  font-weight: 600;
+}
+.toast.revision {
+  border-left-color: #f0a020;
+}
+#statusActions {
+  margin: 10px 0;
+  align-items: center;
+}
+
+/* --- Varios pedidos a la vez (v0.4.2) --- */
+.imported-row .pick {
+  width: auto;
+  flex-shrink: 0;
+}
+.imported-row .api-state {
+  margin-left: auto;
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+/* Enlace / QR de Yango y ruta que resolvió Yango */
+.yango-link {
+  margin: 10px 0;
+}
+.yango-link p {
+  margin: 0 0 6px;
+}
+.qr-box {
+  margin-top: 8px;
+}
+.qr-box svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
