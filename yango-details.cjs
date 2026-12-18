@@ -12,7 +12,9 @@
  *    4. En "Destinatario", elegir "Yo" y pulsar "Siguiente"
  *    5. Escribir el mensaje de RECOGIDA y comprobar que quedó bien escrito
  *    6. Escribir el mensaje de ENTREGA y comprobar que quedó bien escrito
- *    7. Leer el precio del botón "Pedir"  →  NUNCA se pulsa "Pedir"
+ *    7. Leer el precio del botón "Pedir" (prepareDetails NO lo pulsa)
+ *    8. requestOrder(): pulsar "Pedir" SOLO tras la confirmación explícita del
+ *       operador en el panel, con el mismo precio que confirmó.
  *
  *  Regla de seguridad en todo el archivo: si algo no se reconoce con certeza,
  *  se lanza un error y se deja el resto al operador ("fallar cerrado").
@@ -607,7 +609,113 @@ async function prepareDetails(
   };
 }
 
+// ---------------------------------------------------------------------------
+// 5. SOLICITAR (pulsar "Pedir") — SOLO con confirmación explícita del operador
+// ---------------------------------------------------------------------------
+
+/** Textos visibles de una pantalla (máx. 30), con los números largos ocultos (teléfonos). */
+function visibleTexts(a) {
+  const out = [];
+  for (const n of a) {
+    const t = String(n.text || n['content-desc'] || '').trim();
+    if (t && !out.includes(t)) out.push(t.replace(/\d[\d\s]{6,}\d/g, '•••'));
+  }
+  return out.slice(0, 30);
+}
+
+/**
+ * Diálogo "Sin número de apartamento" que Yango muestra tras pulsar Pedir.
+ * Devuelve el punto [x, y] del botón "Continuar sin número" o null.
+ */
+function noApartmentContinue(a) {
+  const title = a.some(n => fold(n.text) === 'sin numero de apartamento');
+  if (!title) return null;
+  const btn = only(
+    a.filter(n => fold(n.text) === 'continuar sin numero' && /Button/.test(n.class || ''))
+  );
+  return btn ? center({ ...btn, clickable: 'true' }) : null;
+}
+
+/**
+ * Pulsa "Pedir" en el formulario "Remitente y receptor" ya preparado.
+ * El servidor solo la llama después de que el operador confirmó en el panel
+ * el precio exacto (expected, en centavos). Antes de pulsar se exige:
+ *  - formulario reconocido, sin el selector de destinatario encima;
+ *  - destinatario "Yo";
+ *  - precio del botón igual al confirmado (si cambió, NO se pulsa);
+ *  - si se pasan los mensajes (typed), que los campos visibles los muestren.
+ * Se pulsa UNA sola vez. Después se espera a que el formulario desaparezca;
+ * si sigue ahí, se avisa y NO se vuelve a pulsar (podría duplicar el pedido).
+ * Devuelve { requested: true, price, at, after: textos visibles, xml }.
+ */
+async function requestOrder(run, expected, { typed = null, pause = sleep, polls = 10 } = {}) {
+  const read = async () => {
+    const xml = await dumpXml(run);
+    return { xml, a: nodes(xml) };
+  };
+  const { a } = await read();
+  const f = form(a);
+  if (noApartmentContinue(a))
+    throw Error(
+      'Yango muestra "Sin número de apartamento": Pedir ya se pulsó. Decide en el celular.'
+    );
+  if (recipientChoice(a) || !f.ready || !f.button)
+    throw Error('Yango no muestra el formulario listo. No se pulsó Pedir.');
+  if (!f.me) throw Error('El destinatario no es "Yo". No se pulsó Pedir.');
+  if (f.price == null || f.price !== expected)
+    throw Error(
+      `El precio cambió (Bs ${((f.price ?? 0) / 100).toFixed(2)}). No se pulsó Pedir; vuelve a confirmar.`
+    );
+  if (typed)
+    for (const key of ['pickup', 'delivery'])
+      if (f[key] && f[key].text !== typed[key])
+        throw Error('El mensaje de ' + key + ' cambió en el celular. No se pulsó Pedir.');
+  const p = center({ ...f.button, clickable: 'true' });
+  if (!p) throw Error('Botón Pedir no identificable. No se pulsó.');
+  await run(['shell', 'input', 'tap', ...p]);
+  const at = new Date().toISOString();
+  // Esperar a que el formulario desaparezca (Yango pasa a buscar repartidor).
+  // Si Yango pregunta "Sin número de apartamento" (validado 17/12/2026), se
+  // pulsa "Continuar sin número" UNA vez: es parte de la misma solicitud que
+  // el operador ya confirmó. No se escribe ningún número.
+  let last = null,
+    dialogTaps = 0;
+  for (let i = 0; i < polls; i++) {
+    await pause(700);
+    try {
+      last = await read();
+    } catch {
+      continue; // pantalla en transición: se vuelve a leer
+    }
+    const go = noApartmentContinue(last.a);
+    if (go) {
+      if (dialogTaps++ >= 1) break; // el diálogo no se cerró: dejarlo al operador
+      await run(['shell', 'input', 'tap', ...go]);
+      i = 0; // dar tiempo de nuevo tras el diálogo
+      continue;
+    }
+    if (!form(last.a).button)
+      return {
+        requested: true,
+        price: f.price,
+        at,
+        after: visibleTexts(last.a),
+        xml: last.xml,
+        dialog: dialogTaps > 0
+      };
+  }
+  const e = Error(
+    'Se pulsó Pedir pero el formulario sigue en pantalla. Revisa el celular; NO se volvió a pulsar.'
+  );
+  e.xml = last?.xml || null;
+  e.tapped = true;
+  throw e;
+}
+
 module.exports = {
+  requestOrder,
+  noApartmentContinue,
+  visibleTexts,
   form,
   recipientChoice,
   recipientNext,

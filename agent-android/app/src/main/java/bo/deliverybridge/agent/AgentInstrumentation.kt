@@ -216,7 +216,10 @@ class AgentInstrumentation : Instrumentation() {
         return sb.toString()
     }
 
-    /** Igual que AccessibilityNodeInfoDumper de uiautomator: solo nodos visibles. */
+    /**
+     * Igual que AccessibilityNodeInfoDumper de uiautomator: solo nodos visibles,
+     * con una excepción (ver keepHidden).
+     */
     private fun dumpNode(n: AccessibilityNodeInfo, index: Int, sb: StringBuilder) {
         val r = Rect()
         n.getBoundsInScreen(r)
@@ -241,9 +244,25 @@ class AgentInstrumentation : Instrumentation() {
         sb.append(">")
         for (i in 0 until n.childCount) {
             val child = n.getChild(i) ?: continue
-            if (child.isVisibleToUser) dumpNode(child, i, sb)
+            if (child.isVisibleToUser || keepHidden(child)) dumpNode(child, i, sb)
         }
         sb.append("</node>")
+    }
+
+    /**
+     * Nodo hoja que Android marca "no visible" pero está (al menos en parte)
+     * dentro de la pantalla. Caso real (17/12/2026): el marcador A del mapa de
+     * inDrive quedó recortado bajo la barra de estado; uiautomator lo incluye y
+     * el agente no, y sin él no se puede verificar la ruta. Solo hojas con
+     * descripción o texto, para no sumar contenedores ocultos.
+     */
+    private fun keepHidden(n: AccessibilityNodeInfo): Boolean {
+        if (n.childCount > 0) return false
+        if (n.contentDescription.isNullOrEmpty() && n.text.isNullOrEmpty()) return false
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        val dm = context.resources.displayMetrics
+        return !r.isEmpty && r.right > 0 && r.bottom > 0 && r.left < dm.widthPixels && r.top < dm.heightPixels
     }
 
     private fun attr(sb: StringBuilder, name: String, value: String) {

@@ -35,12 +35,15 @@
  *    POST /api/details/prepare     reintentar preparación del formulario en Yango
  *    POST /api/orders/preview      abrir ruta y cotizar (opcional: preparar)
  *    POST /api/orders/prepare      abrir ruta, cotizar y preparar formulario
+ *    POST /api/orders/indrive-fill escribir teléfono y comentario en inDrive
+ *    POST /api/orders/request      pulsar Pedir / Ofrece tu precio (confirmado)
  *    POST /api/records             crear o editar un registro manual
  *    POST /api/open                abrir un enlace de ruta o la app de Yango
  *    POST /api/touch               tocar / deslizar en el celular
  *    POST /api/back                pulsar Atrás en el celular
  *
- *  Regla de oro: el programa NUNCA pulsa "Pedir" ni paga. Eso es manual.
+ *  Regla de oro: "Pedir" / "Ofrece tu precio" solo se pulsan con confirmación
+ *  explícita del operador (precio exacto). Nunca se toca el método de pago.
  *  Importes en CENTAVOS (Bs 12,50 → 1250) y distancias en METROS.
  * ============================================================================
  */
@@ -52,9 +55,10 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { parseOrders, normalize } = require('./importer.cjs');
+const { parseOrders, normalize, forceable } = require('./importer.cjs');
 const { openAndQuote } = require('./yango-ui.cjs');
-const { prepareDetails, render } = require('./yango-details.cjs');
+const { prepareDetails, render, requestOrder, textForAdb } = require('./yango-details.cjs');
+const indrive = require('./providers/indrive.cjs');
 const { DatabaseSync } = require('node:sqlite');
 const reports = require('./reports.cjs');
 const quotes = require('./quotes.cjs');
@@ -64,6 +68,7 @@ const envios = require('./yango-envios.cjs');
 const yango = require('./providers/yango.cjs');
 const { createAdb, quoteShell } = require('./adb.cjs');
 const { createTouchGuard } = require('./touch-guard.cjs');
+const { createAutomationLog } = require('./automation-log.cjs');
 const { createAgent, readKind, PKG: AGENT_PKG } = require('./agent.cjs');
 
 // Carpeta raíz del proyecto (D:\YangoBridge), un nivel por encima de web/.
@@ -139,7 +144,8 @@ setInterval(dailyBackup, 60000).unref();
 // El cambio de estado queda en la bitácora y los paneles abiertos avisan.
 setInterval(() => {
   try {
-    for (const m of orderLog.reviewStalled(db)) console.log(`Sin repartidor: ${m.order_id} (${m.minutes} min) → En revisión`);
+    for (const m of orderLog.reviewStalled(db))
+      console.log(`Sin repartidor: ${m.order_id} (${m.minutes} min) → En revisión`);
   } catch (e) {
     logError('vigilancia sin repartidor', e);
   }
@@ -150,7 +156,8 @@ setInterval(async () => {
   if (tracking) return;
   tracking = true;
   try {
-    for (const c of await envios.trackClaims(db)) console.log(`Yango API ${c.order_id}: ${c.from} → ${c.to}`);
+    for (const c of await envios.trackClaims(db))
+      console.log(`Yango API ${c.order_id}: ${c.from} → ${c.to}`);
   } catch (e) {
     logError('seguimiento Yango API', e);
   } finally {
@@ -173,7 +180,15 @@ const defaultTemplates = {
 const branchKey = m => JSON.stringify([m.merchant || m.store, m.coords.slice(0, 2)]);
 // Valores permitidos en los desplegables del formulario manual.
 // "En revisión" (v0.4.2): no se encontró repartidor a tiempo (ver order-log.cjs).
-const statuses = ['Pendiente', 'Cotizado', 'Solicitado', 'En camino', 'Entregado', 'Cancelado', 'En revisión'];
+const statuses = [
+  'Pendiente',
+  'Cotizado',
+  'Solicitado',
+  'En camino',
+  'Entregado',
+  'Cancelado',
+  'En revisión'
+];
 /** Estados del repartidor: al pasar a uno de ellos se notifica al operador. */
 const driverStatuses = ['Solicitado', 'En camino', 'Entregado', 'Cancelado', 'En revisión'];
 const payments = ['Sin definir', 'Efectivo', 'QR', 'Tarjeta'];
@@ -182,13 +197,23 @@ const payments = ['Sin definir', 'Efectivo', 'QR', 'Tarjeta'];
 // 4. UTILIDADES: CONSULTAS Y VALIDACIÓN
 // ---------------------------------------------------------------------------
 
-/** Todos los registros con sus datos de importación y última cotización (más nuevos primero). */
-const list = () =>
-  db
+/**
+ * Todos los registros con sus datos de importación y última cotización (más
+ * nuevos primero). quote_snapshot: hora y precios de la última comparación.
+ */
+const list = () => {
+  const snapshots = quotes.quoteSnapshots(db);
+  return db
     .prepare(
       'SELECT s.*, i.source_status, i.eligible, i.metadata, q.data AS live_quote FROM shipments s LEFT JOIN imported_orders i ON s.order_id=i.order_id LEFT JOIN live_quotes q ON q.order_id=s.order_id ORDER BY s.id DESC'
     )
-    .all();
+    .all()
+    .map(r => ({
+      ...r,
+      quote_snapshot: snapshots[r.order_id] || null,
+      forceable: !!r.metadata && isForceable(r) && canSend(r, true)
+    }));
+};
 
 /**
  * Lanza un error "controlado": su mensaje se muestra al usuario tal cual,
@@ -196,6 +221,83 @@ const list = () =>
  */
 function fail(msg, status = 400) {
   throw Object.assign(new Error(msg), { status });
+}
+
+/**
+ * ¿Se puede enviar (elegir y preparar) este pedido?
+ *  - r: fila con eligible, metadata, status y final_cents
+ *  - force: el operador pidió ENVÍO FORZADO (doble confirmación en el panel).
+ * Normal: elegible, Pendiente/Cotizado y sin costo final. Forzado: además se
+ * aceptan pedidos COMPLETADOS o con repartidor en el origen (importer.forceable;
+ * excepción autorizada por el usuario el 17/12/2026). Nunca con costo final.
+ */
+function canSend(r, force = false) {
+  if (!['Pendiente', 'Cotizado'].includes(r.status) || r.final_cents != null) return false;
+  if (r.eligible) return true;
+  return force === true && isForceable(r);
+}
+/** ¿El pedido (no elegible) admite envío forzado? */
+function isForceable(r) {
+  try {
+    return !r.eligible && forceable(JSON.parse(r.metadata).reasons);
+  } catch {
+    return false;
+  }
+}
+/**
+ * Mensajes de recogida y entrega de un pedido (fila shipments + metadata):
+ * los guardados en detail_drafts_v24 o, si no hay, los de la plantilla.
+ */
+function orderMessages(r) {
+  const meta = JSON.parse(r.metadata);
+  const templates =
+    db
+      .prepare('SELECT pickup,delivery FROM branch_templates_v24 WHERE branch_key=?')
+      .get(branchKey(meta)) || defaultTemplates;
+  const values = {
+    sucursal: r.branch || r.order_name,
+    cliente: r.customer,
+    telefono: r.phone,
+    orden: r.order_id
+  };
+  return (
+    db
+      .prepare('SELECT pickup,delivery FROM detail_drafts_v24 WHERE order_id=?')
+      .get(r.order_id) || {
+      pickup: render(templates.pickup, values),
+      delivery: render(templates.delivery, values)
+    }
+  );
+}
+/** Mensajes tal como se escribieron en Yango (o null si no son compatibles). */
+function typedMessages(m) {
+  try {
+    return { pickup: textForAdb(m.pickup), delivery: textForAdb(m.delivery) };
+  } catch {
+    return null;
+  }
+}
+/** Cambia el estado del envío tras pulsar el botón de solicitud y lo anota. */
+function setSendStatus(id, prev, next, why) {
+  const now = new Date().toISOString();
+  db.prepare('UPDATE shipments SET status=?, updated_at=? WHERE order_id=?').run(next, now, id);
+  orderLog.logEvent(db, id, 'estado', `${prev} → ${next} (${why})`, now);
+}
+/** Guarda la pantalla tras la solicitud en D:\YangoBridge\diagnosticos (local). */
+function saveDiagnostic(id, providerId, xml) {
+  try {
+    const dir = path.join(root, 'diagnosticos');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(
+      dir,
+      `${providerId}-tras-solicitar-${String(id).replace(/[^\w-]/g, '_')}-${Date.now()}.xml`
+    );
+    fs.writeFileSync(file, xml);
+    return file;
+  } catch (e) {
+    logError('diagnostico ' + id, e);
+    return null;
+  }
 }
 /** Lee un texto: recorta espacios, limita a n caracteres y puede exigir que no esté vacío. */
 function str(v, n, required = false) {
@@ -247,8 +349,14 @@ function validate(b) {
  * Ejecuta un comando ADB en el celular configurado (máx. 12 s por comando).
  * Devuelve la salida como Buffer (bytes), necesario para las capturas PNG.
  * (La implementación está en adb.cjs, compartida con diagnostico.cjs.)
+ * Cada comando queda anotado en logs\automatizacion-AAAA-MM-DD.log
+ * (automation-log.cjs) para saber dónde se quedó una automatización.
  */
-const runAdb = createAdb({ adb, serial });
+const automationLog = createAutomationLog({ dir: logDir });
+// inDrive: recogidas aprendidas (direcciones de sucursal) guardadas entre reinicios.
+indrive.useLearnedFile(path.join(root, 'database', 'indrive-recogidas.json'));
+const baseAdb = createAdb({ adb, serial });
+const runAdb = automationLog.wrap(baseAdb, 'adb');
 
 /**
  * Detector de uso manual (touch-guard.cjs): escucha la pantalla táctil y los
@@ -259,18 +367,29 @@ const runAdb = createAdb({ adb, serial });
 const touchGuard = createTouchGuard({ adb, serial });
 if ((process.env.YANGO_DETECTOR || '').toLowerCase() !== 'off') touchGuard.start();
 process.on('exit', () => touchGuard.stop());
-const BUSY_PHONE = 'El celular se está usando a mano. Espera a que esté libre (8 s sin tocarlo) y vuelve a intentar.';
+const BUSY_PHONE =
+  'El celular se está usando a mano. Espera a que esté libre (8 s sin tocarlo) y vuelve a intentar.';
 
 /**
  * Delivery Agent (agent.cjs + agent-android/): lee la pantalla en ~0,1 s en
- * lugar de ~3 s. SOLO se usa para COTIZAR y solo si $env:YANGO_AGENTE = "si".
+ * lugar de ~3 s. SOLO se usa para COTIZAR. Encendido por defecto desde v0.5.2;
+ * se apaga con $env:YANGO_AGENTE = "no" (si falla, vuelve solo a ADB).
  * Android permite una sola lectura de pantalla a la vez: mientras el agente
  * corre, `uiautomator dump` falla. Por eso rawRun lo detiene antes de
  * cualquier lectura directa por ADB (preparar el formulario, etc.).
  */
-const AGENT_ON = (process.env.YANGO_AGENTE || '').toLowerCase() === 'si';
-const agent = createAgent({ adb, serial, run: runAdb, log: m => console.log('[agente] ' + m) });
-const agentRun = agent.wrapRun(runAdb);
+const AGENT_ON = (process.env.YANGO_AGENTE || 'si').toLowerCase() !== 'no';
+const agent = createAgent({
+  adb,
+  serial,
+  run: baseAdb,
+  log: m => {
+    console.log('[agente] ' + m);
+    automationLog.note('[agente] ' + m);
+  }
+});
+// Se registra aquí (y no en baseAdb) para no anotar dos veces cada comando.
+const agentRun = automationLog.wrap(agent.wrapRun(baseAdb), 'agente');
 process.on('exit', () => {
   if (agent.isReady()) agent.stop();
 });
@@ -412,7 +531,11 @@ function storeYangoQuote(id, url, quote, current) {
 /** Registra en el historial (provider_quotes) un resultado crudo de Yango. */
 function logYangoQuote(id, result) {
   try {
-    const r = quotes.normalizeResult(yango.provider, yango.toResult(result), result.timings?.total ?? null);
+    const r = quotes.normalizeResult(
+      yango.provider,
+      yango.toResult(result),
+      result.timings?.total ?? null
+    );
     quotes.saveQuote(db, id, r);
     if (r.status !== 'ok') logError('yango ' + id, r.message);
   } catch (e) {
@@ -554,13 +677,18 @@ const server = http.createServer(async (req, res) => {
 
     // Historial del pedido (order_log), con fecha y hora de cada evento.
     if (req.method === 'GET' && p === '/api/orders/log')
-      return send(200, { log: orderLog.orderLog(db, str(u.searchParams.get('order_id'), 80, true)) });
+      return send(200, {
+        log: orderLog.orderLog(db, str(u.searchParams.get('order_id'), 80, true))
+      });
 
     // ?service=auto para el flujo de envío en auto (por defecto, moto).
     if (req.method === 'GET' && p === '/api/quotes') {
       const service = u.searchParams.get('service') || 'moto';
       if (!quotes.SERVICES.includes(service)) fail('Servicio no válido: moto o auto.');
-      return send(200, quotes.latestQuotes(db, str(u.searchParams.get('order_id'), 80, true), 30, service));
+      return send(
+        200,
+        quotes.latestQuotes(db, str(u.searchParams.get('order_id'), 80, true), 30, service)
+      );
     }
 
     // Cierre de periodo: en pantalla (JSON), descarga CSV o descarga JSON.
@@ -594,9 +722,14 @@ const server = http.createServer(async (req, res) => {
     // Captura de pantalla del celular (la página la pide cada ~0,9 s).
     // API de Yango Delivery: ¿configurada? (sin mostrar el token) y estado de
     // los pedidos creados por API. Los envíos (create/accept) están más abajo.
-    if (req.method === 'GET' && p === '/api/yango-api/status') return send(200, yangoApi.publicStatus());
+    if (req.method === 'GET' && p === '/api/yango-api/status')
+      return send(200, yangoApi.publicStatus());
     if (req.method === 'GET' && p === '/api/yango-api/claims') {
-      const ids = String(u.searchParams.get('ids') || '').split(',').map(x => x.trim()).filter(Boolean).slice(0, 50);
+      const ids = String(u.searchParams.get('ids') || '')
+        .split(',')
+        .map(x => x.trim())
+        .filter(Boolean)
+        .slice(0, 50);
       return send(200, { claims: envios.claimsOf(db, ids) });
     }
     if (req.method === 'GET' && p === '/api/screen') return send(200, await screen(), 'image/png');
@@ -800,7 +933,12 @@ const server = http.createServer(async (req, res) => {
             ).run(o.status, o.eligible ? 1 : 0, JSON.stringify(meta), o.id);
             updated++;
             orderIds.push(o.id);
-            orderLog.logEvent(db, o.id, 'importado', 'Reimportado (datos actualizados). Estado de origen: ' + o.status);
+            orderLog.logEvent(
+              db,
+              o.id,
+              'importado',
+              'Reimportado (datos actualizados). Estado de origen: ' + o.status
+            );
             continue;
           }
           // Pedido nuevo: crear el registro y sus datos de importación.
@@ -831,7 +969,9 @@ const server = http.createServer(async (req, res) => {
             db,
             o.id,
             'importado',
-            'Pedido importado. Estado de origen: ' + o.status + (o.eligible ? '' : ' (solo consulta)')
+            'Pedido importado. Estado de origen: ' +
+              o.status +
+              (o.eligible ? '' : ' (solo consulta)')
           );
         }
         db.exec('COMMIT');
@@ -853,7 +993,8 @@ const server = http.createServer(async (req, res) => {
     // --- FASE 1: comparar precios de todos los proveedores -----------------
     // Cotiza el pedido en Yango (celular), inDrive y Uber (cuando estén
     // integrados) y la estimación interna. No escribe nombres, teléfonos ni
-    // mensajes en ninguna app y nunca solicita un repartidor.
+    // mensajes en ninguna app y nunca solicita un repartidor (eso es
+    // /api/orders/request, tras la confirmación final del operador).
     // reuseSeconds (opcional, máx. 600): reutilizar una cotización de Yango
     // de este pedido si tiene menos de esos segundos.
     // service: 'moto' (por defecto, pestaña Envíos) o 'auto' (pestaña Envíos
@@ -866,7 +1007,12 @@ const server = http.createServer(async (req, res) => {
       const service = b.service == null ? 'moto' : str(b.service, 10, true);
       if (!quotes.SERVICES.includes(service)) fail('Servicio no válido: moto o auto.');
       const known = quotes.PROVIDERS.map(q => q.id);
-      if (b.providers != null && (!Array.isArray(b.providers) || !b.providers.length || !b.providers.every(x => known.includes(x))))
+      if (
+        b.providers != null &&
+        (!Array.isArray(b.providers) ||
+          !b.providers.length ||
+          !b.providers.every(x => known.includes(x)))
+      )
         fail('Lista de proveedores no válida.');
       const providers = quotes.PROVIDERS.filter(q => !b.providers || b.providers.includes(q.id));
       const sql =
@@ -879,7 +1025,9 @@ const server = http.createServer(async (req, res) => {
       try {
         // ¿Hay cotizaciones recientes que se puedan reutilizar?
         const cached = {};
-        const reuse = Number.isInteger(b.reuseSeconds) ? Math.min(600, Math.max(0, b.reuseSeconds)) : 0;
+        const reuse = Number.isInteger(b.reuseSeconds)
+          ? Math.min(600, Math.max(0, b.reuseSeconds))
+          : 0;
         const fromRow = (pid, row, cents) => ({
           ...quotes.normalizeResult(
             quotes.PROVIDERS.find(q => q.id === pid),
@@ -904,12 +1052,21 @@ const server = http.createServer(async (req, res) => {
         // poder elegirla después.
         if (service === 'auto')
           for (const pid of ['yango', 'uber']) {
-            const moto = motoRows.find(q => q.provider === pid && q.status === 'ok' && q.age_s <= 180);
+            const moto = motoRows.find(
+              q => q.provider === pid && q.status === 'ok' && q.age_s <= 180
+            );
             if (!cached[pid] && moto?.details?.extra?.auto != null)
               cached[pid] = { ...fromRow(pid, moto, moto.details.extra.auto), derived: true };
           }
-        // Direcciones que resolvió Yango (inDrive las necesita: no acepta coordenadas).
-        const yangoRow = motoRows.find(q => q.provider === 'yango' && q.status === 'ok' && q.age_s <= 600);
+        // Direcciones que resolvió Yango (inDrive busca la RECOGIDA por ese texto).
+        // Las direcciones de un pedido no cambian (si se reimporta con otra ruta,
+        // se descarta todo): sirve la última lectura de Yango, aunque sea antigua.
+        // Así se puede cotizar solo inDrive sin volver a abrir Yango.
+        const yangoRow = quotes
+          .latestQuotes(db, id, 30, 'moto')
+          .history.find(
+            q => q.provider === 'yango' && q.status === 'ok' && q.details?.extra?.route
+          );
         const order = {
           order_id: id,
           url: meta.url,
@@ -924,7 +1081,9 @@ const server = http.createServer(async (req, res) => {
           run: AGENT_ON ? agentRun : rawRun,
           guard: touchGuard,
           quoteShell,
-          history: () => quotes.yangoHistory(db)
+          history: () => quotes.yangoHistory(db),
+          // Registro de la automatización: inicio y fin de cada proveedor.
+          trace: text => automationLog.note(`[pedido ${id}] ${text}`)
         };
         const results = await quotes.compare({ ctx, order, cached, service, providers });
         // Si el pedido se reimportó con otra ruta durante la consulta, no se guarda nada.
@@ -934,29 +1093,40 @@ const server = http.createServer(async (req, res) => {
         for (const q of results) {
           if (q.reused && !q.derived) continue;
           quotes.saveQuote(db, id, q);
-          if (q.status !== 'no_configurado') orderLog.logEvent(
-            db,
-            id,
-            'cotizacion',
-            `${q.name || q.provider} ${q.service}: ${q.status}` +
-              (q.price_cents != null ? ` Bs ${(q.price_cents / 100).toFixed(2)} (${q.price_type})` : '') +
-              (q.duration_ms ? ` · ${(q.duration_ms / 1000).toFixed(1)} s` : '') +
-              (q.status !== 'ok' && q.message ? ' · ' + q.message : '')
-          );
+          if (q.status !== 'no_configurado')
+            orderLog.logEvent(
+              db,
+              id,
+              'cotizacion',
+              `${q.name || q.provider} ${q.service}: ${q.status}` +
+                (q.price_cents != null
+                  ? ` Bs ${(q.price_cents / 100).toFixed(2)} (${q.price_type})`
+                  : '') +
+                (q.duration_ms ? ` · ${(q.duration_ms / 1000).toFixed(1)} s` : '') +
+                (q.status !== 'ok' && q.message ? ' · ' + q.message : '')
+            );
           if (q.status === 'error') logError(q.provider + ' ' + id, q.message);
         }
         const y = results.find(q => q.provider === 'yango');
-        if (y?.status === 'ok' && !y.reused && y.raw?.quote) storeYangoQuote(id, meta.url, y.raw.quote, current);
+        if (y?.status === 'ok' && !y.reused && y.raw?.quote)
+          storeYangoQuote(id, meta.url, y.raw.quote, current);
         const eligible =
-          !!current.eligible && ['Pendiente', 'Cotizado'].includes(current.status) && current.final_cents == null;
+          !!current.eligible &&
+          ['Pendiente', 'Cotizado'].includes(current.status) &&
+          current.final_cents == null;
         return send(200, {
           order_id: id,
           service,
           eligible,
+          // Envío forzado disponible (pedido completado o con repartidor en el origen).
+          forceable: !eligible && canSend(current, true),
           reasons: meta.reasons || [],
           cheapest: quotes.cheapest(results),
           // "raw" (datos internos de la lectura) no se envía al navegador.
-          results: results.map(({ raw, ...q }) => ({ ...q, can_prepare: q.can_prepare && eligible }))
+          results: results.map(({ raw, ...q }) => ({
+            ...q,
+            can_prepare: q.can_prepare && eligible
+          }))
         });
       } finally {
         busy = false;
@@ -970,16 +1140,22 @@ const server = http.createServer(async (req, res) => {
     //   accept: el operador confirma → Yango busca repartidor.
     //   claims: estado de los pedidos creados por API.
     if (p === '/api/yango-api/create' || p === '/api/yango-api/accept') {
-      const ids = Array.isArray(b.order_ids) ? [...new Set(b.order_ids.map(x => str(x, 80, true)))] : [];
+      const ids = Array.isArray(b.order_ids)
+        ? [...new Set(b.order_ids.map(x => str(x, 80, true)))]
+        : [];
       if (!ids.length || ids.length > 4) fail('Elige entre 1 y 4 pedidos.');
       // Solo pedidos elegibles: pendientes / cotizados, sin repartidor ni costo final.
       const rowsById = {};
       for (const id of ids) {
         const r = db
-          .prepare('SELECT s.*,i.eligible,i.metadata FROM shipments s JOIN imported_orders i ON i.order_id=s.order_id WHERE s.order_id=?')
+          .prepare(
+            'SELECT s.*,i.eligible,i.metadata FROM shipments s JOIN imported_orders i ON i.order_id=s.order_id WHERE s.order_id=?'
+          )
           .get(id);
         if (!r) fail('Pedido no encontrado: ' + id, 404);
-        const okStatus = p.endsWith('create') ? ['Pendiente', 'Cotizado'] : ['Pendiente', 'Cotizado', 'En revisión'];
+        const okStatus = p.endsWith('create')
+          ? ['Pendiente', 'Cotizado']
+          : ['Pendiente', 'Cotizado', 'En revisión'];
         if (!r.eligible || !okStatus.includes(r.status) || r.final_cents != null)
           fail('Pedido ' + id + ': histórico, asignado o con costo final. No se envía.', 409);
         rowsById[id] = r;
@@ -991,10 +1167,18 @@ const server = http.createServer(async (req, res) => {
           const r = rowsById[id],
             meta = JSON.parse(r.metadata);
           const templates =
-            db.prepare('SELECT pickup,delivery FROM branch_templates_v24 WHERE branch_key=?').get(branchKey(meta)) ||
-            defaultTemplates;
-          const values = { sucursal: r.branch || r.order_name, cliente: r.customer, telefono: r.phone, orden: r.order_id };
-          const msgs = db.prepare('SELECT pickup,delivery FROM detail_drafts_v24 WHERE order_id=?').get(id) || {
+            db
+              .prepare('SELECT pickup,delivery FROM branch_templates_v24 WHERE branch_key=?')
+              .get(branchKey(meta)) || defaultTemplates;
+          const values = {
+            sucursal: r.branch || r.order_name,
+            cliente: r.customer,
+            telefono: r.phone,
+            orden: r.order_id
+          };
+          const msgs = db
+            .prepare('SELECT pickup,delivery FROM detail_drafts_v24 WHERE order_id=?')
+            .get(id) || {
             pickup: render(templates.pickup, values),
             delivery: render(templates.delivery, values)
           };
@@ -1025,13 +1209,27 @@ const server = http.createServer(async (req, res) => {
       const id = str(b.order_id, 80, true),
         next = str(b.status, 30, true),
         note = str(b.note, 200);
-      if (!driverStatuses.includes(next)) fail('Estado no válido para el envío.');
-      const r = db.prepare('SELECT status FROM shipments WHERE order_id=?').get(id);
+      // "Pendiente" solo para deshacer una solicitud cancelada en la app
+      // (desde Solicitado o En revisión y sin costo final).
+      if (!driverStatuses.includes(next) && next !== 'Pendiente')
+        fail('Estado no válido para el envío.');
+      const r = db.prepare('SELECT status,final_cents FROM shipments WHERE order_id=?').get(id);
       if (!r) fail('Pedido no encontrado.', 404);
+      if (
+        next === 'Pendiente' &&
+        (!['Solicitado', 'En revisión'].includes(r.status) || r.final_cents != null)
+      )
+        fail('Solo un pedido Solicitado o En revisión, sin costo final, vuelve a Pendiente.', 409);
       if (r.status === next) return send(200, { ok: true, status: next, unchanged: true });
       const now = new Date().toISOString();
       db.prepare('UPDATE shipments SET status=?, updated_at=? WHERE order_id=?').run(next, now, id);
-      orderLog.logEvent(db, id, 'estado', `${r.status} → ${next} (operador)` + (note ? ' · ' + note : ''), now);
+      orderLog.logEvent(
+        db,
+        id,
+        'estado',
+        `${r.status} → ${next} (operador)` + (note ? ' · ' + note : ''),
+        now
+      );
       return send(200, { ok: true, status: next });
     }
 
@@ -1046,12 +1244,24 @@ const server = http.createServer(async (req, res) => {
         service = b.service == null ? 'moto' : str(b.service, 10, true);
       const r = db
         .prepare(
-          'SELECT s.status,s.final_cents,i.eligible FROM imported_orders i JOIN shipments s ON s.order_id=i.order_id WHERE s.order_id=?'
+          'SELECT s.status,s.final_cents,i.eligible,i.metadata FROM imported_orders i JOIN shipments s ON s.order_id=i.order_id WHERE s.order_id=?'
         )
         .get(id);
       if (!r) fail('Orden importada no encontrada.', 404);
-      if (!r.eligible || !['Pendiente', 'Cotizado'].includes(r.status) || r.final_cents != null)
-        fail('Pedido histórico, asignado o con costo final: solo consulta, no se elige proveedor.', 409);
+      const forced = !r.eligible && b.force === true;
+      if (!canSend(r, b.force === true))
+        fail(
+          'Pedido histórico, asignado o con costo final: solo consulta, no se elige proveedor.',
+          409
+        );
+      if (forced)
+        orderLog.logEvent(
+          db,
+          id,
+          'forzado',
+          'Envío FORZADO por el operador (pedido no pendiente en el origen): ' +
+            (JSON.parse(r.metadata).reasons || []).join('; ')
+        );
       try {
         const choice = quotes.chooseProvider(db, id, providerId, service);
         orderLog.logEvent(
@@ -1140,13 +1350,19 @@ const server = http.createServer(async (req, res) => {
         let result;
         try {
           // Reutiliza la pantalla si Yango sigue mostrando la ruta recién cotizada.
-          result = await prepareDetails(guardedRun(), yango.routeUrl(m.url), { pickup, delivery }, quoteShell, {
-            open: async () => {
-              const opened = await yangoOpen(id, m.url, { reuse: true });
-              logYangoQuote(id, opened);
-              return opened;
+          result = await prepareDetails(
+            guardedRun(),
+            yango.routeUrl(m.url),
+            { pickup, delivery },
+            quoteShell,
+            {
+              open: async () => {
+                const opened = await yangoOpen(id, m.url, { reuse: true });
+                logYangoQuote(id, opened);
+                return opened;
+              }
             }
-          });
+          );
         } catch (e) {
           logError('preparar ' + id, e);
           orderLog.logEvent(db, id, 'error', 'Preparación en Yango incompleta: ' + e.message);
@@ -1193,18 +1409,19 @@ const server = http.createServer(async (req, res) => {
     //   preview: abre la ruta en Yango y guarda la tarifa. Si autoDetails es
     //            true (al importar un solo pedido) también prepara el formulario.
     //   prepare: abre, cotiza y prepara el formulario (solo pedidos elegibles).
-    // Nunca se pulsa "Pedir".
+    // Aquí nunca se pulsa "Pedir": eso lo hace /api/orders/request.
     if (p === '/api/orders/prepare' || p === '/api/orders/preview') {
       const id = str(b.order_id, 80, true),
         r = db
           .prepare(
-            'SELECT s.status,i.eligible,i.metadata FROM imported_orders i JOIN shipments s ON s.order_id=i.order_id WHERE s.order_id=?'
+            'SELECT s.status,s.final_cents,i.eligible,i.metadata FROM imported_orders i JOIN shipments s ON s.order_id=i.order_id WHERE s.order_id=?'
           )
           .get(id);
       if (!r) fail('Orden importada no encontrada.', 404);
+      const force = p === '/api/orders/prepare' && b.force === true;
       if (
         p === '/api/orders/prepare' &&
-        (!r.eligible || !['Pendiente', 'Cotizado'].includes(r.status))
+        !canSend({ ...r, final_cents: r.final_cents ?? null }, force)
       )
         fail('Orden no elegible para preparar otro envio.', 409);
       const { url } = JSON.parse(r.metadata);
@@ -1232,13 +1449,7 @@ const server = http.createServer(async (req, res) => {
         let prepared = null,
           detailsWarning = null;
         const wantsDetails = p === '/api/orders/prepare' || b.autoDetails === true;
-        if (
-          wantsDetails &&
-          result.quote &&
-          current.eligible &&
-          ['Pendiente', 'Cotizado'].includes(current.status) &&
-          current.final_cents === null
-        ) {
+        if (wantsDetails && result.quote && canSend(current, force)) {
           const row = db.prepare('SELECT * FROM shipments WHERE order_id=?').get(id),
             meta = JSON.parse(current.metadata);
           const templates =
@@ -1304,12 +1515,7 @@ const server = http.createServer(async (req, res) => {
             orderLog.logEvent(db, id, 'error', 'Preparación en Yango incompleta: ' + e.message);
             detailsWarning = 'Cotización guardada, pero preparación incompleta: ' + e.message;
           }
-        } else if (
-          wantsDetails &&
-          (!current.eligible ||
-            !['Pendiente', 'Cotizado'].includes(current.status) ||
-            current.final_cents !== null)
-        )
+        } else if (wantsDetails && !canSend(current, force))
           detailsWarning =
             'Solo consulta; no se prepararon detalles. ' +
             (JSON.parse(current.metadata).reasons || []).join('; ') +
@@ -1321,6 +1527,125 @@ const server = http.createServer(async (req, res) => {
           ...result,
           prepared,
           detailsWarning
+        });
+      } finally {
+        busy = false;
+      }
+    }
+    // --- Enviar de verdad (solo con confirmación explícita del operador) ----
+    //   indrive-fill: en "Detalles" de inDrive escribe el teléfono del
+    //                 destinatario y el comentario; devuelve el precio actual.
+    //   request:      pulsa UNA vez "Pedir" (Yango) u "Ofrece tu precio"
+    //                 (inDrive) con el precio exacto que confirmó el operador.
+    // Exige: pedido enviable (canSend, también forzado), elección guardada de
+    // ese proveedor y el celular libre. Tras pulsar, el estado cambia para que
+    // el mismo pedido no se pueda volver a solicitar por error.
+    if (p === '/api/orders/indrive-fill' || p === '/api/orders/request') {
+      const id = str(b.order_id, 80, true),
+        force = b.force === true,
+        providerId = p === '/api/orders/indrive-fill' ? 'indrive' : str(b.provider, 20, true);
+      if (!['yango', 'indrive'].includes(providerId)) fail('Proveedor sin envío automático.');
+      const r = db
+        .prepare(
+          'SELECT s.*,i.eligible,i.metadata FROM shipments s JOIN imported_orders i ON i.order_id=s.order_id WHERE s.order_id=?'
+        )
+        .get(id);
+      if (!r) fail('Orden importada no encontrada.', 404);
+      if (!canSend(r, force)) fail('Pedido no enviable (estado, costo final o no elegible).', 409);
+      const choice = quotes.latestChoice(db, id, 'moto');
+      if (choice?.provider !== providerId)
+        fail('Primero elige ' + providerId + ' con el botón Enviar.', 409);
+      const expected = p === '/api/orders/request' ? Number(b.expected_cents) : null;
+      if (p === '/api/orders/request' && !(Number.isSafeInteger(expected) && expected > 0))
+        fail('Falta el precio confirmado.');
+      const messages = orderMessages(r);
+      const indriveRoute = () => {
+        const q = quotes
+          .latestQuotes(db, id, 30, 'moto')
+          .history.find(
+            h => h.provider === 'indrive' && h.status === 'ok' && h.details?.extra?.route
+          );
+        if (!q) fail('No hay cotización inDrive con ruta. Cotiza inDrive primero.', 409);
+        return q.details.extra.route;
+      };
+      if (busy) fail('Hay otro comando en curso.', 409);
+      busy = true;
+      try {
+        // Yango: lectura directa por ADB (la misma que preparó el formulario).
+        // inDrive: por el agente, igual que al cotizar (lecturas de ~0,3 s).
+        const fast = AGENT_ON && providerId === 'indrive';
+        let run;
+        if (fast) {
+          await agent.start();
+          if (touchGuard.recentlyUsed(8000)) fail(BUSY_PHONE, 409);
+          run = touchGuard.wrap(agentRun, Date.now());
+        } else run = guardedRun();
+        const tag = force ? ' [FORZADO]' : '';
+        if (p === '/api/orders/indrive-fill') {
+          const route = indriveRoute();
+          let filled;
+          try {
+            filled = await indrive.fillDetails(
+              { run, quoteShell },
+              { route, phone: r.phone, comment: messages.delivery }
+            );
+          } catch (e) {
+            orderLog.logEvent(db, id, 'error', 'inDrive: detalles incompletos: ' + e.message);
+            fail(e.message, 422);
+          }
+          orderLog.logEvent(
+            db,
+            id,
+            'preparado',
+            `inDrive listo (teléfono del destinatario y comentario escritos), desde Bs ${(filled.price / 100).toFixed(2)}. Falta confirmar "Ofrece tu precio".` +
+              tag
+          );
+          return send(200, { ok: true, price: filled.price, route: filled.route });
+        }
+        // --- request ---
+        let done;
+        try {
+          done =
+            providerId === 'yango'
+              ? await requestOrder(run, expected, { typed: typedMessages(messages) })
+              : await indrive.requestOffer(
+                  { run },
+                  { route: indriveRoute(), phone: r.phone, comment: messages.delivery, expected }
+                );
+        } catch (e) {
+          if (e.xml) saveDiagnostic(id, providerId, e.xml);
+          orderLog.logEvent(
+            db,
+            id,
+            'error',
+            `Solicitud ${providerId}${tag}: ${e.message}` +
+              (e.tapped ? ' (el botón SÍ se pulsó)' : '')
+          );
+          if (e.tapped)
+            setSendStatus(id, r.status, 'En revisión', 'botón pulsado sin confirmar el cambio');
+          fail(e.message, 422);
+        }
+        const file = done.xml ? saveDiagnostic(id, providerId, done.xml) : null;
+        // Yango: el formulario desapareció → Solicitado. inDrive: la pantalla
+        // siguiente aún no está validada → En revisión (lo confirma el operador).
+        const next = providerId === 'yango' ? 'Solicitado' : 'En revisión';
+        const label = providerId === 'yango' ? 'Pedir' : 'Ofrece tu precio';
+        setSendStatus(id, r.status, next, `${label} pulsado`);
+        orderLog.logEvent(
+          db,
+          id,
+          'solicitud',
+          `${label} pulsado en ${providerId} por Bs ${(expected / 100).toFixed(2)} (confirmado por el operador)${tag}. ` +
+            (done.left === false ? 'La pantalla NO cambió; revisa el celular. ' : '') +
+            'Pantalla siguiente: ' +
+            (done.after || []).slice(0, 8).join(' | ')
+        );
+        return send(200, {
+          ok: true,
+          status: next,
+          after: done.after,
+          left: done.left !== false,
+          diagnostic: file
         });
       } finally {
         busy = false;
@@ -1388,7 +1713,12 @@ const server = http.createServer(async (req, res) => {
         try {
           return send(200, {
             ok: true,
-            ...(await openAndQuote(guardedRun(), yango.routeUrl(link.href), quoteShell, yango.openOptions()))
+            ...(await openAndQuote(
+              guardedRun(),
+              yango.routeUrl(link.href),
+              quoteShell,
+              yango.openOptions()
+            ))
           });
         } finally {
           busy = false;

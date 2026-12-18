@@ -33,25 +33,52 @@ const defaults = {
  *  - timeout: milisegundos máximos por comando (12 s por defecto).
  *  - Si falla, lanza un error con mensaje claro y status 503.
  */
-function createAdb({ adb = defaults.adb, serial = defaults.serial, timeout = 12000 } = {}) {
-  return function runAdb(args) {
-    return new Promise((resolve, reject) =>
-      execFile(
+function createAdb({
+  adb = defaults.adb,
+  serial = defaults.serial,
+  timeout = 12000,
+  reconnectMs = RECONNECT_MS,
+  exec = execFile
+} = {}) {
+  const target = serial ? ['-s', serial] : [];
+
+  /** Ejecuta un comando adb y devuelve { err, out, stderr }. */
+  const once = (args, ms) =>
+    new Promise(resolve =>
+      exec(
         adb,
-        serial ? ['-s', serial, ...args] : args,
-        { encoding: 'buffer', timeout, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
-        (err, out) =>
-          err
-            ? reject(
-                Object.assign(
-                  new Error('ADB no responde. Comprueba el USB, desbloqueo y autorizacion.'),
-                  { status: 503, cause: err }
-                )
-              )
-            : resolve(out)
+        [...target, ...args],
+        { encoding: 'buffer', timeout: ms, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+        (err, out, stderr) => resolve({ err, out, stderr: String(stderr || '') })
       )
     );
+
+  return async function runAdb(args) {
+    let r = await once(args, timeout);
+    // Mini corte del USB: el comando NO llegó al celular (adb lo dice en
+    // stderr). Se espera a que vuelva y se repite UNA vez. Si el error es otro
+    // (p. ej. tiempo agotado), no se repite: el comando pudo haberse ejecutado.
+    if (r.err && isDisconnected(r.stderr + ' ' + (r.err.message || ''))) {
+      const back = await once(['wait-for-device'], reconnectMs);
+      if (!back.err) r = await once(args, timeout);
+    }
+    if (r.err)
+      throw Object.assign(
+        new Error('ADB no responde. Comprueba el USB, desbloqueo y autorizacion.'),
+        { status: 503, cause: r.err }
+      );
+    return r.out;
   };
+}
+
+/** Milisegundos que se espera a que el celular vuelva tras un corte del USB. */
+const RECONNECT_MS = 20000;
+
+/** ¿El error de adb indica que el celular se desconectó (el comando no se envió)? */
+function isDisconnected(text) {
+  return /device (?:'[^']*' )?not found|device offline|no devices\/emulators found/i.test(
+    text
+  );
 }
 
 /**
@@ -62,4 +89,4 @@ function quoteShell(s) {
   return "'" + s.replace(/'/g, "'\\''") + "'";
 }
 
-module.exports = { createAdb, quoteShell, defaults, root };
+module.exports = { createAdb, isDisconnected, quoteShell, defaults, root };

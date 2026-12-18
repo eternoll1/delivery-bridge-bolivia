@@ -257,4 +257,24 @@ function normalize(o) {
   };
 }
 
-module.exports = { parseOrders, normalize };
+/**
+ * ¿Se permite el ENVÍO FORZADO? (excepción autorizada por el usuario el
+ * 17/12/2026). Solo si TODOS los motivos de "solo consulta" son de un pedido
+ * COMPLETADO o con repartidor en el origen. Nunca si hay cancelación,
+ * reembolso, retiro, entrega externa, asignación en curso o prueba.
+ *  - reasons: lista de motivos que puso classify() al importar
+ */
+const FORCEABLE_STATUS = ['complete', 'completed', 'delivered', 'dispatched', 'assigned'];
+function forceable(reasons) {
+  if (!Array.isArray(reasons) || !reasons.length) return false;
+  return reasons.every(r => {
+    const st = String(r).match(/^Estado original: (.+)$/);
+    if (st) return FORCEABLE_STATUS.includes(st[1].trim().toLowerCase());
+    return (
+      r === 'Tiene conductor o estado de conductor registrado' ||
+      r === 'Historial con despacho, entrega o cancelacion'
+    );
+  });
+}
+
+module.exports = { parseOrders, normalize, forceable };

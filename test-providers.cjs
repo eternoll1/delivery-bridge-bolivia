@@ -164,7 +164,61 @@ const screen = (name, pkg) => nodes(fs.readFileSync(__dirname + '/fixtures/' + n
   });
   assert.deepEqual(seen, { from: 'A 1', to: 'B 2' });
 
-  console.log('Proveedores: direcciones, inDrive (detalles, buscador), Uber (editor, opciones, OCR) y ruta de Yango OK');
+  // --- inDrive v0.5.2: destino por enlace geo:, servicio Entregas y otras localidades.
+  {
+    const ind = require('./providers/indrive.cjs');
+    const PKG = ind.PKG;
+    assert.strictEqual(ind.geoLink([-17.77, -63.19, -17.774383, -63.1869202]), 'geo:-17.774383,-63.1869202');
+    assert.strictEqual(ind.geoLink([1, 2]), null);
+    assert.strictEqual(ind.geoLink([0, 0, 'x', 1]), null);
+    // Servicios tras el enlace: "Entregas" visible, oculta (hay que desplazar) y visible tras desplazar.
+    let c = ind.classify(screen('indrive-servicios-geo', PKG));
+    assert.strictEqual(c.kind, 'servicios');
+    assert.strictEqual(c.entregas.text, 'Entregas');
+    c = ind.classify(screen('indrive-servicios-sin-entregas', PKG));
+    assert.strictEqual(c.kind, 'servicios');
+    assert.strictEqual(c.entregas, null);
+    assert.ok(ind.classify(screen('indrive-servicios-desplazada', PKG)).entregas);
+    // "Entregas" recortado al borde de la lista (8 px de alto): no se toca.
+    {
+      const { nodes } = require('./yango-ui.cjs');
+      const xml = fs
+        .readFileSync(__dirname + '/fixtures/indrive-servicios-sin-entregas.xml', 'utf8')
+        .replace('text="Moto"', 'text="Entregas"');
+      assert.strictEqual(ind.classify(nodes(xml, PKG)).entregas, null);
+    }
+    // Detalles con el destino puesto por coordenadas.
+    c = ind.classify(screen('indrive-detalles-geo', PKG));
+    assert.strictEqual(c.kind, 'detalles');
+    assert.strictEqual(c.dropoff.text, 'Av. Busch 433 (Centro)');
+    assert.strictEqual(c.price, 2060);
+    // Caso real del cuelgue: "Germán Busch 433 · Cotoca" ya no es candidato.
+    c = ind.classify(screen('indrive-ruta-cotoca', PKG));
+    assert.strictEqual(c.kind, 'ruta');
+    assert.strictEqual(c.items.find(i => i.km === 13.8).sub, 'Cotoca');
+    const picks = ind.candidates(c.items, 'Avenida German Busch, 433').map(i => i.text + ' · ' + i.sub);
+    assert.ok(!picks.some(p => /Cotoca|Montero/.test(p)), picks.join(' | '));
+    assert.ok(ind.otherTown('Cotoca') && ind.otherTown('Montero') && !ind.otherTown('Norte'));
+    assert.ok(!ind.otherTown('Santa Cruz de la Sierra') && !ind.otherTown(null));
+    // El campo puede mostrar la búsqueda con espacios o mayúsculas.
+    assert.ok(ind.fieldShows('Busch 6 ', 'busch 6'));
+    assert.ok(!ind.fieldShows('Avenida German Busch 6', 'busch 7'));
+    assert.ok(!ind.fieldShows('', 'busch 6'));
+    // Recogidas aprendidas: se guardan en el archivo y se recuperan al reiniciar.
+    {
+      const os = require('os'),
+        path = require('path');
+      const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'indrive-')), 'recogidas.json');
+      fs.writeFileSync(file, JSON.stringify({ 'avenida german busch 6': { query: 1, text: 'Avenida Busch 6' }, malo: { query: 'x' } }));
+      ind.learnedPickups.clear();
+      ind.useLearnedFile(file);
+      assert.deepStrictEqual(ind.learnedPickups.get('avenida german busch 6'), { query: 1, text: 'Avenida Busch 6' });
+      assert.ok(!ind.learnedPickups.has('malo'));
+      ind.learnedPickups.clear();
+    }
+  }
+
+  console.log('Proveedores: direcciones, inDrive (detalles, buscador, enlace geo, Entregas, localidades), Uber (editor, opciones, OCR) y ruta de Yango OK');
 })().catch(e => {
   console.error(e);
   process.exitCode = 1;

@@ -1,6 +1,6 @@
 {
   "name": "delivery-bridge-bolivia",
-  "version": "0.5.0",
+  "version": "0.5.2",
   "private": true,
   "description": "Panel local para cotizar, preparar y seguir envíos de paquetes en Yango, Uber Envíos e inDrive Entregas",
   "scripts": {

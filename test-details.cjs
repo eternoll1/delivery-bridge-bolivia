@@ -14,7 +14,8 @@ const {
   recipientNext,
   prepareDetails,
   textForAdb,
-  render
+  render,
+  requestOrder
 } = require('./yango-details.cjs');
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 const node = (label, bounds, opts = {}) =>
@@ -207,6 +208,67 @@ async function scenario(existing = '', expand = false, contactMode = 'normal') {
   assert.equal(delivery, messages.delivery);
   assert.equal(calls.filter(a => a[1].startsWith('input text ')).length, 2);
 }
+/**
+ * requestOrder (pulsar "Pedir" tras la confirmación del operador): solo con el
+ * formulario listo, destinatario Yo y el MISMO precio; se pulsa una sola vez.
+ */
+async function requestScenarios() {
+  // Pantalla según cuántos toques hubo: 0 → screens[0], 1 → screens[1]…
+  const fake = (screens, taps) => async args => {
+    if (args[0] === 'exec-out')
+      return Buffer.from(screens[Math.min(taps.length, screens.length - 1)]);
+    if (args[2] === 'tap') taps.push(args.slice(3).map(Number));
+    return Buffer.from('');
+  };
+  const pause = async () => {};
+  const searching = xml(node('Buscando repartidor', '[0,500][1080,600]'));
+  // Precio distinto al confirmado: no se pulsa.
+  let taps = [];
+  await assert.rejects(requestOrder(fake([details()], taps), 1300, { pause }), /precio cambió/);
+  assert.equal(taps.length, 0);
+  // Destinatario que no es "Yo": no se pulsa.
+  await assert.rejects(requestOrder(fake([details({ me: false })], taps), 1400, { pause }), /Yo/);
+  assert.equal(taps.length, 0);
+  // Mensaje distinto en el celular: no se pulsa.
+  await assert.rejects(
+    requestOrder(fake([details({ pickup: 'otro' })], taps), 1400, {
+      pause,
+      typed: { pickup: 'Motoclick', delivery: '' }
+    }),
+    /cambió/
+  );
+  assert.equal(taps.length, 0);
+  // Todo correcto: un toque en el centro de Pedir y el formulario desaparece.
+  const r = await requestOrder(fake([details(), searching], taps), 1400, { pause });
+  assert.equal(r.requested, true);
+  assert.deepEqual(taps, [[540, 1378]]);
+  assert.deepEqual(r.after, ['Buscando repartidor']);
+  // Diálogo "Sin número de apartamento" (pantalla real anonimizada): se pulsa
+  // "Continuar sin número" una vez y luego desaparece el formulario.
+  const dialog = require('node:fs').readFileSync(
+    __dirname + '/fixtures/yango-sin-apartamento.xml',
+    'utf8'
+  );
+  taps = [];
+  const d = await requestOrder(fake([details(), dialog, searching], taps), 1400, { pause });
+  assert.equal(d.requested, true);
+  assert.equal(d.dialog, true);
+  assert.deepEqual(taps, [
+    [540, 1378],
+    [298, 1330]
+  ]);
+  // Si el diálogo ya está en pantalla (Pedir ya pulsado antes), no se pulsa nada.
+  taps = [];
+  await assert.rejects(requestOrder(fake([dialog], taps), 1100, { pause }), /ya se pulsó/);
+  assert.equal(taps.length, 0);
+  // El formulario no desaparece: error y NO se vuelve a pulsar.
+  taps = [];
+  await assert.rejects(
+    requestOrder(fake([details()], taps), 1400, { pause, polls: 3 }),
+    e => e.tapped === true
+  );
+  assert.equal(taps.length, 1);
+}
 (async () => {
   await scenario();
   await scenario('', true);
@@ -214,6 +276,7 @@ async function scenario(existing = '', expand = false, contactMode = 'normal') {
   await scenario('', false, 'direct');
   await scenario('', true, 'next');
   await scenario('texto anterior');
+  await requestScenarios();
   console.log(
     'Detalles: dos campos separados, scroll, destinatario Yo, precio y bloqueo de texto anterior OK'
   );

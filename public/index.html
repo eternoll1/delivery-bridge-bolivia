@@ -93,7 +93,7 @@
             <strong>Transporte de paquetes en moto</strong><br /><span>Modo predeterminado</span>
           </p>
           <p id="compareStatus" class="hint" role="status"></p>
-          <!-- Una fila por proveedor: nombre, estado, precio y botón Elegir -->
+          <!-- Una fila por proveedor: nombre, estado, precio y botón Enviar -->
           <ul id="compareRows" class="offers"></ul>
           <!-- Enlace de Yango (el mismo del QR de Motoclick) y la ruta que resolvió Yango.
                El celular por USB no necesita el QR: el servidor abre el enlace directo. -->
@@ -111,6 +111,9 @@
             <button id="markRequested">Ya pedí el envío (Solicitado)</button>
             <button id="markOnWay" class="secondary">Repartidor asignado (En camino)</button>
             <button id="markDelivered" class="secondary">Entregado</button>
+            <button id="markPending" class="secondary" title="Si cancelaste la solicitud en la app">
+              Volver a Pendiente
+            </button>
             <span id="shipmentStatus" class="pill"></span>
           </div>
           <!-- Historial del pedido con fecha y hora -->
@@ -121,8 +124,9 @@
           <p class="hint">
             Tarifa real: leída en la app del proveedor en ese momento (puede cambiar). Estimación
             interna: cálculo propio con cotizaciones anteriores, NO es una tarifa y no se puede
-            elegir. Elegir guarda tu decisión; preparar no solicita el repartidor: la confirmación
-            final siempre es manual en el celular.
+            elegir. Enviar guarda tu decisión y prepara el envío (Yango: Yo y mensajes; inDrive:
+            teléfono y comentario). El repartidor solo se solicita si aceptas la última confirmación
+            con el precio real; Uber se completa a mano en su app.
           </p>
         </section>
         <!-- Dos columnas: izquierda = formulario y detalles; derecha = visor del celular -->
@@ -347,9 +351,26 @@
       <!-- Avisos en pantalla (cambios de estado del repartidor) -->
       <div id="toasts" class="toasts" aria-live="assertive"></div>
     </main>
+    <!-- Elegir proveedores antes de cotizar (Enter / Comparar precios / Cotizar de nuevo).
+         Recuerda la última elección; por defecto, solo Yango. -->
+    <dialog id="providerPick" class="provider-pick">
+      <form method="dialog">
+        <h3>¿Dónde quieres cotizar?</h3>
+        <label><input type="checkbox" name="p" value="yango" /> Yango</label>
+        <label><input type="checkbox" name="p" value="indrive" /> inDrive</label>
+        <label><input type="checkbox" name="p" value="uber" /> Uber</label>
+        <p class="hint" id="providerPickHint">
+          Enter confirma. Se recuerda tu elección para la próxima vez.
+        </p>
+        <menu>
+          <button value="cancel" class="secondary" formnovalidate>Cancelar</button>
+          <button value="ok" id="providerPickOk">Cotizar</button>
+        </menu>
+      </form>
+    </dialog>
     <!-- PIE DE PÁGINA -->
     <footer>
-      Delivery Bridge Bolivia v0.5.0 · Prototipo independiente, no afiliado a Yango · Solo 127.0.0.1
+      Delivery Bridge Bolivia v0.5.2 · Prototipo independiente, no afiliado a Yango · Solo 127.0.0.1
     </footer>
   </body>
 </html>

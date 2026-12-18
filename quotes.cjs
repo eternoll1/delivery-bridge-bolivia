@@ -137,6 +137,45 @@ function latestQuotes(db, orderId, limit = 30, service = 'moto') {
  * Datos para la estimación interna: [{ km, cents }] de cotizaciones reales
  * de Yango moto con distancia conocida (la última de cada pedido).
  */
+/** Minutos que abarca una misma comparación (los proveedores van uno tras otro). */
+const SNAPSHOT_WINDOW_MS = 10 * 60 * 1000;
+
+/**
+ * "Foto" de la última comparación de cada pedido (envío en moto), para la
+ * tabla de registros: hora de la cotización, mejor precio de ese momento y
+ * todos los precios leídos. Solo precios reales o sugeridos (nunca la
+ * estimación interna). Devuelve { [order_id]: { at, provider, price_cents,
+ * price_type, prices: [{ provider, price_cents, price_type, at }] } }.
+ */
+function quoteSnapshots(db) {
+  const rows = db
+    .prepare(
+      "SELECT order_id, provider, service, price_cents, price_type, at FROM provider_quotes WHERE status='ok' AND price_cents IS NOT NULL AND price_type!='estimado' ORDER BY at DESC"
+    )
+    .all()
+    .filter(r => serviceOf(r) === 'moto');
+  const out = {};
+  for (const r of rows) {
+    const snap = (out[r.order_id] ||= { last: Date.parse(r.at), prices: [] });
+    // Solo la comparación más reciente: lecturas de hasta 10 min antes de la última.
+    if (snap.last - Date.parse(r.at) > SNAPSHOT_WINDOW_MS) continue;
+    // Un precio por proveedor (el más reciente).
+    if (snap.prices.some(p => p.provider === r.provider)) continue;
+    snap.prices.push({ provider: r.provider, price_cents: r.price_cents, price_type: r.price_type, at: r.at });
+  }
+  for (const [id, snap] of Object.entries(out)) {
+    const best = [...snap.prices].sort((a, b) => a.price_cents - b.price_cents)[0];
+    out[id] = {
+      at: new Date(snap.last).toISOString(), // hora de la última lectura de esa comparación
+      provider: best.provider, // mejor opción de ese momento
+      price_cents: best.price_cents,
+      price_type: best.price_type,
+      prices: snap.prices
+    };
+  }
+  return out;
+}
+
 function yangoHistory(db) {
   return db
     .prepare(
@@ -214,6 +253,19 @@ async function compare({ ctx, order, providers = PROVIDERS, cached = {}, timeout
     if (phone && ctx.guard.recentlyUsed(GUARD_IDLE_MS))
       return normalizeResult(p, { status: 'interferencia', message: busyMsg }, 0, service);
     const pctx = phone ? { ...ctx, run: ctx.guard.wrap(ctx.run, t0) } : ctx;
+    const r = await runQuote(p, pctx, t0, phone);
+    // Registro de la automatización (opcional): resultado de cada proveedor.
+    ctx.trace?.(
+      `${p.name} ${service}: ${r.status}` +
+        (r.price_cents != null ? ` Bs ${(r.price_cents / 100).toFixed(2)}` : '') +
+        ` · ${(r.duration_ms / 1000).toFixed(1)} s` +
+        (r.status !== 'ok' && r.message ? ' · ' + r.message : '')
+    );
+    return r;
+  };
+  /** Ejecuta la cotización de un proveedor y la normaliza (nunca lanza). */
+  const runQuote = async (p, pctx, t0, phone) => {
+    ctx.trace?.(`${p.name} ${service}: inicio`);
     try {
       // Los del celular no llevan tiempo límite aquí: cortar a mitad dejaría
       // el celular ocupado. Ya tienen sus propios límites por comando ADB.
@@ -337,6 +389,7 @@ module.exports = {
   saveQuote,
   latestQuotes,
   yangoHistory,
+  quoteSnapshots,
   compare,
   cheapest,
   chooseProvider,
