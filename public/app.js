@@ -821,7 +821,7 @@ function renderCompare(
       const btn = document.createElement('button');
       btn.textContent = text;
       if (secondary) btn.className = 'secondary';
-      // Envío forzado: pedido completado o con repartidor en el origen (doble confirmación).
+      // Envío forzado: cualquier pedido "solo consulta" (una confirmación con los motivos).
       btn.disabled = !(eligible || forceable);
       btn.title = eligible
         ? title
@@ -955,11 +955,45 @@ function pickedSteps(steps, picked) {
  *  - picked: proveedores elegidos; si no se indica (moto), se pregunta con el
  *    diálogo. null en auto = todos.
  */
+/** Pedidos con envío forzado ya autorizado por el operador en esta sesión. */
+const forcedOk = new Set();
+
+/** Motivos de "solo consulta" de un pedido importado (completado, prueba…). */
+function reasonsOf(id) {
+  const r = rows.find(x => x.order_id === id);
+  try {
+    return JSON.parse(r.metadata).reasons || [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Autorización ÚNICA de envío forzado al cotizar (Enter / Comparar precios):
+ * si algún pedido es "solo consulta" se muestra UNA confirmación con sus
+ * motivos. Aceptar lo habilita para Enviar; cancelar cotiza solo como consulta.
+ */
+function authorizeForced(ids) {
+  const pending = ids.filter(
+    id => rows.find(x => x.order_id === id)?.eligible === 0 && !forcedOk.has(id)
+  );
+  if (!pending.length) return;
+  const lines = pending.map(id => '• ' + id + ': ' + (reasonsOf(id).join('; ') || 'no pendiente'));
+  const ok = confirm(
+    'ENVÍO FORZADO\n\n' +
+      lines.join('\n') +
+      '\n\nFigura completado, de prueba u otro motivo. Si lo envías se solicitará un repartidor ' +
+      'REAL.\n\n¿Estás seguro? (Aceptar: cotizar y permitir Enviar · Cancelar: solo cotizar)'
+  );
+  if (ok) pending.forEach(id => forcedOk.add(id));
+}
+
 async function compareOrder(id, service = currentService, picked) {
   if (consulting) throw Error('Hay una consulta en curso.');
   if (service === 'moto' && picked === undefined) {
     picked = await askProviders();
     if (!picked) return void msg('Cotización cancelada.');
+    authorizeForced([id]);
   }
   consulting = true;
   stopCompare = false;
@@ -1057,7 +1091,9 @@ async function compareOrder(id, service = currentService, picked) {
               : 'Solo consulta: ' +
                 (d.reasons.join('; ') || 'pedido no pendiente') +
                 (d.forceable
-                  ? '. Puedes usar "Enviar (forzado)" con doble confirmación.'
+                  ? forcedOk.has(id)
+                    ? '. Envío forzado AUTORIZADO: pulsa "Enviar (forzado)".'
+                    : '. Puedes usar "Enviar (forzado)" (pide una confirmación).'
                   : '. No enviable: este motivo no admite envío forzado.')) +
         ' (' +
         Math.round((Date.now() - t0) / 1000) +
@@ -1219,26 +1255,15 @@ const canAutoPrepare = provider => provider === 'yango' && currentService === 'm
 async function sendWith(id, q, btn, force = false) {
   const name = providerName(q.provider);
   const auto = canAutoPrepare(q.provider);
-  // Envío FORZADO (pedido completado o con repartidor en el origen): doble
-  // confirmación. 1) aviso; 2) escribir el número de pedido.
-  if (force) {
-    if (
-      !confirm(
-        'ENVÍO FORZADO · pedido ' +
-          id +
-          '\n\n' +
-          'Este pedido figura COMPLETADO o con repartidor en Motoclick. Enviarlo puede generar un ' +
-          'SEGUNDO repartidor y un cobro extra.\n\n¿Seguro que quieres enviarlo igual?'
-      )
-    )
-      return;
-    const typed = prompt(
-      'Para confirmar el envío forzado, escribe el número de pedido (' + id + '):'
-    );
-    if (typed == null) return;
-    if (typed.trim() !== id) return void msg('Número de pedido incorrecto: no se envió nada.');
-  }
+  // Envío FORZADO: el aviso con los motivos va en esta misma confirmación
+  // (una sola). Si ya se autorizó al cotizar con Enter, se recuerda.
+  const warning = force
+    ? '⚠ ENVÍO FORZADO: ' +
+      (reasonsOf(id).join('; ') || 'pedido no pendiente') +
+      '.\nSe solicitará un repartidor REAL igualmente.\n\n'
+    : '';
   const question =
+    warning +
     'Pedido ' +
     id +
     ' · ' +
@@ -1258,6 +1283,7 @@ async function sendWith(id, q, btn, force = false) {
           ' (no se pide nada desde aquí).') +
     '\n\n¿Continuar?';
   if (!confirm(question)) return;
+  if (force) forcedOk.add(id);
   btn.disabled = true;
   try {
     const d = await (
@@ -1558,8 +1584,10 @@ function renderImported(result) {
     area.append(row);
   }
   // Barra de acciones para varios pedidos.
-  const eligibleIds = [...new Set([...result.orderIds, ...stale])].filter(
-    id => rows.find(x => x.order_id === id)?.eligible === 1
+  // Todos los pedidos importados (también completados o de prueba: para ellos
+  // compareMany pide una sola autorización de envío forzado).
+  const eligibleIds = [...new Set([...result.orderIds, ...stale])].filter(id =>
+    rows.some(x => x.order_id === id)
   );
   if (eligibleIds.length > 1 || apiStatus?.sending) {
     const bar = document.createElement('div');
@@ -1598,6 +1626,7 @@ api('yango-api/status')
 async function compareMany(ids, btn) {
   const picked = await askProviders(); // una sola pregunta para todo el lote
   if (!picked) return void msg('Cotización cancelada.');
+  authorizeForced(ids); // una sola autorización para los pedidos de solo consulta
   btn.disabled = true;
   try {
     for (const [i, id] of ids.entries()) {

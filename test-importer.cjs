@@ -149,27 +149,7 @@ const alias = {
 assert.equal(normalize(alias).id, 'ALT-1');
 assert(normalize(alias).eligible);
 assert.equal(normalize(alias).customer, 'Cliente alternativo');
-// Envío forzado (autorizado 17/12/2026): solo pedidos completados o con repartidor.
-{
-  const { forceable } = require('./importer.cjs');
-  const done = [
-    'Estado original: complete',
-    'Tiene conductor o estado de conductor registrado',
-    'Historial con despacho, entrega o cancelacion'
-  ];
-  assert.strictEqual(forceable(done), true);
-  assert.strictEqual(forceable(['Estado original: delivered']), true);
-  assert.strictEqual(forceable([]), false); // elegible: no hace falta forzar
-  assert.strictEqual(forceable(['Pedido marcado como prueba']), false);
-  assert.strictEqual(forceable([...done, 'Pedido marcado como prueba']), false);
-  assert.strictEqual(forceable(['Estado original: canceled']), false);
-  assert.strictEqual(forceable([...done, 'Cancelado']), false);
-  assert.strictEqual(forceable([...done, 'Reembolso']), false);
-  assert.strictEqual(forceable(['Retiro por cliente']), false);
-  assert.strictEqual(forceable(['Asignacion en curso']), false);
-}
-
 console.log(
-  'Importador: seis casos anonimizados, lotes, envolturas, aliases, errores y bloqueos y envío forzado OK'
+  'Importador: seis casos anonimizados, lotes, envolturas, aliases, errores y bloqueos OK'
 );
 module.exports = { samples, pending };

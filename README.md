@@ -41,7 +41,7 @@ confirmado. Uber (Siguiente) y la confirmación por API siguen siendo manuales.
 - **Envío real con confirmación final:** Enviar prepara la app y pide la última confirmación con
   el precio leído en el celular. Yango: si aparece "Sin número de apartamento", se pulsa
   "Continuar sin número". La pantalla posterior se guarda en `diagnosticos\`.
-- **Envío forzado** de pedidos completados en el origen (doble confirmación).
+- **Envío forzado** de cualquier pedido importado (completado, prueba…), con una confirmación.
 - **Volver a Pendiente:** tras cancelar una solicitud en la app, el pedido se puede enviar de nuevo.
 - **inDrive más rápido y estable:** entrega por coordenadas (enlace `geo:`), recogidas aprendidas
   por sucursal, descarte de otras localidades, segunda búsqueda si inDrive no responde, cierre del
@@ -226,10 +226,11 @@ lectura**:
      mensajes o el precio no coinciden, no se pulsa nada. Si se cancela, el formulario queda
      listo para pulsarlo a mano.
    - En **Uber** solo se guarda la elección: el envío se completa en su app.
-   - **Envío forzado:** un pedido que en el origen figura **completado** o con repartidor muestra
-     **Enviar (forzado)**. Pide doble confirmación (aviso y escribir el número de pedido) y queda
-     anotado como "forzado" en el historial. Nunca se permite en pedidos cancelados, de prueba,
-     reembolsos, retiros o con costo final.
+   - **Envío forzado:** cualquier pedido "solo consulta" (completado, de prueba, entrega externa
+     u otro motivo) muestra **Enviar (forzado)**. Al cotizar con Enter aparece **una** confirmación
+     con los motivos ("¿Estás seguro?"); al pulsar Enviar, la confirmación de envío repite el aviso.
+     Queda anotado como "forzado" en el historial. Solo se bloquea si en este sistema el pedido ya
+     está Solicitado, En camino o Entregado (para no pedir dos veces) o tiene costo final.
    - También puedes abrir el pedido con **Ver QR de Yango** o **Copiar enlace**.
 4. **Registro de precios.** En la tabla de registros, bajo **Comparar precios**, se ve la hora en
    que se generó el pedido y la hora y los precios de la última comparación (todo queda guardado).

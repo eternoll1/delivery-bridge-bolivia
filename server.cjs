@@ -55,7 +55,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { parseOrders, normalize, forceable } = require('./importer.cjs');
+const { parseOrders, normalize } = require('./importer.cjs');
 const { openAndQuote } = require('./yango-ui.cjs');
 const { prepareDetails, render, requestOrder, textForAdb } = require('./yango-details.cjs');
 const indrive = require('./providers/indrive.cjs');
@@ -226,78 +226,23 @@ function fail(msg, status = 400) {
 /**
  * ¿Se puede enviar (elegir y preparar) este pedido?
  *  - r: fila con eligible, metadata, status y final_cents
- *  - force: el operador pidió ENVÍO FORZADO (doble confirmación en el panel).
- * Normal: elegible, Pendiente/Cotizado y sin costo final. Forzado: además se
- * aceptan pedidos COMPLETADOS o con repartidor en el origen (importer.forceable;
- * excepción autorizada por el usuario el 17/12/2026). Nunca con costo final.
+ *  - force: el operador confirmó el ENVÍO FORZADO en el panel.
+ * Normal: elegible, Pendiente/Cotizado y sin costo final. Forzado: además
+ * cualquier pedido "solo consulta" (isForceable; autorizado por el
+ * usuario 17-18/12/2026). Nunca si aquí ya está Solicitado/En camino/
+ * Entregado o tiene costo final: evita pedir dos veces el mismo envío.
  */
 function canSend(r, force = false) {
   if (!['Pendiente', 'Cotizado'].includes(r.status) || r.final_cents != null) return false;
   if (r.eligible) return true;
   return force === true && isForceable(r);
 }
-/** ¿El pedido (no elegible) admite envío forzado? */
-function isForceable(r) {
-  try {
-    return !r.eligible && forceable(JSON.parse(r.metadata).reasons);
-  } catch {
-    return false;
-  }
-}
 /**
- * Mensajes de recogida y entrega de un pedido (fila shipments + metadata):
- * los guardados en detail_drafts_v24 o, si no hay, los de la plantilla.
+ * ¿El pedido (no elegible) admite envío forzado? Cualquier pedido importado
+ * "solo consulta", sea cual sea el motivo (autorizado 18/12/2026).
  */
-function orderMessages(r) {
-  const meta = JSON.parse(r.metadata);
-  const templates =
-    db
-      .prepare('SELECT pickup,delivery FROM branch_templates_v24 WHERE branch_key=?')
-      .get(branchKey(meta)) || defaultTemplates;
-  const values = {
-    sucursal: r.branch || r.order_name,
-    cliente: r.customer,
-    telefono: r.phone,
-    orden: r.order_id
-  };
-  return (
-    db
-      .prepare('SELECT pickup,delivery FROM detail_drafts_v24 WHERE order_id=?')
-      .get(r.order_id) || {
-      pickup: render(templates.pickup, values),
-      delivery: render(templates.delivery, values)
-    }
-  );
-}
-/** Mensajes tal como se escribieron en Yango (o null si no son compatibles). */
-function typedMessages(m) {
-  try {
-    return { pickup: textForAdb(m.pickup), delivery: textForAdb(m.delivery) };
-  } catch {
-    return null;
-  }
-}
-/** Cambia el estado del envío tras pulsar el botón de solicitud y lo anota. */
-function setSendStatus(id, prev, next, why) {
-  const now = new Date().toISOString();
-  db.prepare('UPDATE shipments SET status=?, updated_at=? WHERE order_id=?').run(next, now, id);
-  orderLog.logEvent(db, id, 'estado', `${prev} → ${next} (${why})`, now);
-}
-/** Guarda la pantalla tras la solicitud en D:\YangoBridge\diagnosticos (local). */
-function saveDiagnostic(id, providerId, xml) {
-  try {
-    const dir = path.join(root, 'diagnosticos');
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(
-      dir,
-      `${providerId}-tras-solicitar-${String(id).replace(/[^\w-]/g, '_')}-${Date.now()}.xml`
-    );
-    fs.writeFileSync(file, xml);
-    return file;
-  } catch (e) {
-    logError('diagnostico ' + id, e);
-    return null;
-  }
+function isForceable(r) {
+  return !r.eligible && !!r.metadata;
 }
 /** Lee un texto: recorta espacios, limita a n caracteres y puede exigir que no esté vacío. */
 function str(v, n, required = false) {
