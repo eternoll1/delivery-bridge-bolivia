@@ -20,18 +20,29 @@
  *  Seguridad: puerto solo en 127.0.0.1 del celular (adb forward), token
  *  aleatorio en cada arranque, solo lectura. Nunca toca la pantalla.
  *
- *  Activar: $env:YANGO_AGENTE = "si"   (desactivado por defecto)
+ *  Encendido por defecto; se apaga con $env:YANGO_AGENTE = "no". Si la APK no
+ *  está compilada o no se puede instalar, se avisa UNA vez y se sigue con ADB.
  * ============================================================================
  */
 
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 const { spawn: nodeSpawn } = require('child_process');
 
 const PKG = 'bo.deliverybridge.agent';
 const INSTRUMENTATION = PKG + '/.AgentInstrumentation';
 const DEFAULT_PORT = 28734;
-const APK = path.join(__dirname, 'agent-android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+const APK = path.join(
+  __dirname,
+  'agent-android',
+  'app',
+  'build',
+  'outputs',
+  'apk',
+  'debug',
+  'app-debug.apk'
+);
 
 /** ¿Es un comando de lectura de pantalla de uiautomator? Devuelve 'normal', 'rapida' o null. */
 function readKind(args) {
@@ -41,11 +52,27 @@ function readKind(args) {
   return /\btimeout\b/.test(s) ? 'rapida' : 'normal';
 }
 
-function createAgent({ adb, serial, run, port = DEFAULT_PORT, spawn = nodeSpawn, fetchImpl = fetch, log = () => {} }) {
+/** ¿Está la APK compilada en el equipo? (agent-android/app/build/outputs/apk/debug) */
+const apkExists = () => fs.existsSync(APK);
+
+function createAgent({
+  adb,
+  serial,
+  run,
+  port = DEFAULT_PORT,
+  spawn = nodeSpawn,
+  fetchImpl = fetch,
+  log = () => {}
+}) {
   let token = null,
     child = null,
     ready = false,
     starting = null;
+  // Motivo por el que el agente no se puede usar en un celular (APK ausente,
+  // instalación fallida…). Se recuerda por celular: NO se reintenta en cada
+  // cotización; se sigue con ADB normal.
+  const unavailable = new Map();
+  const serialNow = () => (typeof serial === 'function' ? serial() : serial) || '';
   const stats = { agent: 0, fallback: 0, agentMs: 0 };
 
   const base = `http://127.0.0.1:${port}`;
@@ -53,7 +80,10 @@ function createAgent({ adb, serial, run, port = DEFAULT_PORT, spawn = nodeSpawn,
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), timeoutMs);
     try {
-      const r = await fetchImpl(base + p, { headers: { 'X-Agent-Token': token }, signal: ctl.signal });
+      const r = await fetchImpl(base + p, {
+        headers: { 'X-Agent-Token': token },
+        signal: ctl.signal
+      });
       if (r.status !== 200) throw Error('Agente respondió ' + r.status);
       return await r.text();
     } finally {
@@ -65,17 +95,51 @@ function createAgent({ adb, serial, run, port = DEFAULT_PORT, spawn = nodeSpawn,
   async function start() {
     if (ready) return true;
     if (starting) return starting;
+    const dev = serialNow();
+    if (unavailable.has(dev)) return false; // ya se avisó: seguir con ADB
     starting = (async () => {
       try {
         const list = (await run(['shell', 'pm', 'list', 'instrumentation'])).toString();
         if (!list.includes(INSTRUMENTATION)) {
+          // 1) ¿Existe la APK compilada? (no viene en el repositorio)
+          if (!apkExists()) {
+            unavailable.set(
+              dev,
+              'Delivery Agent no instalado y falta la APK (' +
+                APK +
+                '). Compílala con "gradle assembleDebug" en agent-android (ver README). Se usa ADB normal.'
+            );
+            log(unavailable.get(dev));
+            return false;
+          }
           log('Instalando Delivery Agent en el celular…');
-          await run(['install', '-r', APK]);
+          try {
+            await run(['install', '-r', APK]);
+          } catch (e) {
+            unavailable.set(
+              dev,
+              'No se pudo instalar Delivery Agent: ' + e.message + ' Se usa ADB normal.'
+            );
+            log(unavailable.get(dev));
+            return false;
+          }
         }
         await run(['forward', `tcp:${port}`, `tcp:${port}`]);
         token = crypto.randomBytes(18).toString('hex');
-        const args = ['shell', 'am', 'instrument', '-w', '-e', 'token', token, '-e', 'port', String(port), INSTRUMENTATION];
-        child = spawn(adb, serial ? ['-s', serial, ...args] : args, { windowsHide: true });
+        const args = [
+          'shell',
+          'am',
+          'instrument',
+          '-w',
+          '-e',
+          'token',
+          token,
+          '-e',
+          'port',
+          String(port),
+          INSTRUMENTATION
+        ];
+        child = spawn(adb, dev ? ['-s', dev, ...args] : args, { windowsHide: true });
         child.on('error', () => {});
         child.on('exit', () => {
           child = null;
@@ -149,6 +213,7 @@ function createAgent({ adb, serial, run, port = DEFAULT_PORT, spawn = nodeSpawn,
 
   const status = () => ({
     ready,
+    no_disponible: unavailable.get(serialNow()) || null,
     lecturas_agente: stats.agent,
     promedio_ms: stats.agent ? Math.round(stats.agentMs / stats.agent) : null,
     vueltas_a_adb: stats.fallback
@@ -157,4 +222,4 @@ function createAgent({ adb, serial, run, port = DEFAULT_PORT, spawn = nodeSpawn,
   return { start, stop, wrapRun, status, isReady: () => ready };
 }
 
-module.exports = { createAgent, readKind, PKG, APK, INSTRUMENTATION };
+module.exports = { createAgent, readKind, apkExists, PKG, APK, INSTRUMENTATION };

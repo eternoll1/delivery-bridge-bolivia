@@ -40,14 +40,18 @@ function createAdb({
   reconnectMs = RECONNECT_MS,
   exec = execFile
 } = {}) {
-  const target = serial ? ['-s', serial] : [];
+  // serial puede ser texto o una función (el panel permite cambiar de celular).
+  const target = () => {
+    const s = typeof serial === 'function' ? serial() : serial;
+    return s ? ['-s', s] : [];
+  };
 
   /** Ejecuta un comando adb y devuelve { err, out, stderr }. */
   const once = (args, ms) =>
     new Promise(resolve =>
       exec(
         adb,
-        [...target, ...args],
+        [...target(), ...args],
         { encoding: 'buffer', timeout: ms, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
         (err, out, stderr) => resolve({ err, out, stderr: String(stderr || '') })
       )
@@ -63,10 +67,10 @@ function createAdb({
       if (!back.err) r = await once(args, timeout);
     }
     if (r.err)
-      throw Object.assign(
-        new Error('ADB no responde. Comprueba el USB, desbloqueo y autorizacion.'),
-        { status: 503, cause: r.err }
-      );
+      throw Object.assign(new Error(explainAdb(r.stderr, r.err, timeout)), {
+        status: 503,
+        cause: r.err
+      });
     return r.out;
   };
 }
@@ -75,10 +79,31 @@ function createAdb({
 const RECONNECT_MS = 20000;
 
 /** ¿El error de adb indica que el celular se desconectó (el comando no se envió)? */
+/**
+ * Mensaje comprensible para un fallo de ADB, según lo que respondió adb.
+ *  - stderr: salida de error de adb; err: error del proceso; ms: tiempo límite.
+ */
+function explainAdb(stderr, err, ms) {
+  const t = String(stderr || '') + ' ' + String(err?.message || '');
+  if (err?.code === 'ENOENT')
+    return 'No se encontró adb.exe. Revisa la ruta (variable YANGO_ADB o android-sdk\\platform-tools).';
+  if (/more than one device|more than one emulator/i.test(t))
+    return 'Hay más de un celular conectado: elige uno en "Celular remoto" (o define YANGO_DEVICE).';
+  if (/unauthorized/i.test(t))
+    return 'El celular no autorizó la depuración USB: acepta el aviso en su pantalla.';
+  if (/no devices\/emulators found|device (?:'[^']*' )?not found/i.test(t))
+    return 'No hay celular conectado por USB (o se desconectó).';
+  if (/device offline/i.test(t))
+    return 'El celular está desconectado (offline). Reconecta el cable.';
+  if (err?.killed || /ETIMEDOUT|timed out/i.test(t))
+    return `El celular no respondió en ${Math.round(ms / 1000)} s. Revisa que esté desbloqueado.`;
+  if (/INSTALL_FAILED|Failed to install|No such file/i.test(t))
+    return 'No se pudo instalar la APK: ' + t.trim().slice(0, 160);
+  return 'ADB no responde. Comprueba el USB, desbloqueo y autorización.';
+}
+
 function isDisconnected(text) {
-  return /device (?:'[^']*' )?not found|device offline|no devices\/emulators found/i.test(
-    text
-  );
+  return /device (?:'[^']*' )?not found|device offline|no devices\/emulators found/i.test(text);
 }
 
 /**
@@ -89,4 +114,4 @@ function quoteShell(s) {
   return "'" + s.replace(/'/g, "'\\''") + "'";
 }
 
-module.exports = { createAdb, isDisconnected, quoteShell, defaults, root };
+module.exports = { createAdb, isDisconnected, explainAdb, quoteShell, defaults, root };

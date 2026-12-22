@@ -112,6 +112,64 @@ function parseOrders(text) {
 /** Devuelve el primer valor que no esté vacío (sirve para aceptar alias de campos). */
 const pick = (...v) => v.find(x => x != null && String(x).trim() !== '');
 
+// ---------------------------------------------------------------------------
+// UBICACIONES: COORDENADAS O ENLACE DE GOOGLE MAPS (22/12/2026)
+// ---------------------------------------------------------------------------
+
+/** ¿Es un enlace corto de Google Maps (hay que abrirlo para ver las coordenadas)? */
+const isShortMapsLink = s =>
+  /^https?:\/\/(maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\//i.test(String(s || '').trim());
+
+/** [lat, lon] válidos o null. */
+function validPair(lat, lon) {
+  const a = Number(lat),
+    b = Number(lon);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || Math.abs(a) > 90 || Math.abs(b) > 180)
+    return null;
+  if (a === 0 && b === 0) return null; // 0,0 = sin ubicación
+  return [a, b];
+}
+
+/**
+ * Lee una ubicación escrita por el operador:
+ *  - coordenadas: "-17.7853, -63.1812" (también con espacio o punto y coma);
+ *  - enlace de Google Maps (largo): usa, por orden de precisión, el punto del
+ *    lugar (!3d…!4d…), q= / query= / ll= / destination=, /search/ o /place/
+ *    con coordenadas, y por último el centro del mapa (@lat,lon).
+ * Devuelve [lat, lon] o null. Los enlaces CORTOS (maps.app.goo.gl) los
+ * expande antes el servidor (resolveShortLinks).
+ */
+function parseLocation(text) {
+  if (Array.isArray(text) && text.length === 2) return validPair(text[0], text[1]);
+  if (text && typeof text === 'object')
+    return validPair(text.lat ?? text.latitude, text.lon ?? text.lng ?? text.longitude);
+  let s = String(text ?? '').trim();
+  if (!s) return null;
+  const num = '(-?\\d{1,3}(?:\\.\\d+)?)';
+  // 1) Coordenadas sueltas.
+  let m = s.match(new RegExp('^' + num + '\\s*[,;\\s]\\s*' + num + '$'));
+  if (m) return validPair(m[1], m[2]);
+  if (!/^https?:\/\//i.test(s)) return null;
+  try {
+    s = decodeURIComponent(s);
+  } catch {}
+  // 2) Punto exacto del lugar.
+  m = s.match(new RegExp('!3d' + num + '!4d' + num));
+  if (m) return validPair(m[1], m[2]);
+  // 3) Parámetros con coordenadas.
+  m = s.match(
+    new RegExp('[?&](?:q|query|ll|destination|daddr|center)=' + num + '\\s*,\\s*\\+?' + num)
+  );
+  if (m) return validPair(m[1], m[2]);
+  // 4) /search/lat,lon  /place/lat,lon  /dir/.../lat,lon (el último par)
+  const pairs = [...s.matchAll(new RegExp('/' + num + ',\\s*\\+?' + num + '(?=[/?,&]|$)', 'g'))];
+  if (pairs.length) return validPair(pairs.at(-1)[1], pairs.at(-1)[2]);
+  // 5) Centro del mapa (menos preciso).
+  m = s.match(new RegExp('@' + num + ',' + num));
+  if (m) return validPair(m[1], m[2]);
+  return null;
+}
+
 /**
  * Valida y limpia un pedido crudo. Devuelve un objeto con nombres fijos.
  * Lanza un error (con mensaje en español) si falta algo obligatorio.
@@ -149,12 +207,39 @@ function normalize(o) {
       throw Error('Coordenada invalida: ' + key);
     return Number(v);
   };
+  // Ubicación escrita como coordenadas "lat, lon" o enlace de Google Maps
+  // (origen = comercio, destino = cliente). Si viene, tiene prioridad.
+  const place = (label, ...values) => {
+    const v = pick(...values);
+    if (v == null) return null;
+    if (isShortMapsLink(v))
+      throw Error(`Enlace corto de Google Maps sin expandir (${label}). Vuelve a importar.`);
+    const c = parseLocation(v);
+    if (!c)
+      throw Error(
+        `Ubicación de ${label} no reconocida: usa "lat, lon" o un enlace de Google Maps.`
+      );
+    return c;
+  };
+  const fromPlace = place(
+    'origen',
+    o.from_location,
+    o.fromLocation,
+    o.origen,
+    o.merchant_location,
+    o.from_maps
+  );
+  const toPlace = place('destino', o.to_location, o.toLocation, o.destino, o.to_maps);
   // Orden fijo: [lat origen, lon origen, lat destino, lon destino]
   const coords = [
-    coord('from_latitude', 90, 'fromLatitude'),
-    coord('from_longitude', 180, 'fromLongitude'),
-    coord('to_latitude', 90, 'toLatitude'),
-    coord('to_longitude', 180, 'toLongitude')
+    ...(fromPlace || [
+      coord('from_latitude', 90, 'fromLatitude'),
+      coord('from_longitude', 180, 'fromLongitude')
+    ]),
+    ...(toPlace || [
+      coord('to_latitude', 90, 'toLatitude'),
+      coord('to_longitude', 180, 'toLongitude')
+    ])
   ];
   // 0,0 significa "sin ubicación" (es un punto en el océano).
   if ((coords[0] === 0 && coords[1] === 0) || (coords[2] === 0 && coords[3] === 0))
@@ -257,4 +342,4 @@ function normalize(o) {
   };
 }
 
-module.exports = { parseOrders, normalize };
+module.exports = { parseOrders, normalize, parseLocation, isShortMapsLink };

@@ -4,7 +4,7 @@ Panel web local para cotizar, preparar y seguir **envíos de paquetes en moto** 
 flujo aparte) en **Yango**, **Uber Envíos** e **inDrive Entregas**. Usa las cuentas personales de
 cada app en un celular Android conectado por USB.
 
-Versión vigente: **0.5.2**.
+Versión vigente: **0.6.0**.
 
 ## Qué hace
 
@@ -35,6 +35,32 @@ El sistema **nunca solicita un repartidor por su cuenta**. Al pulsar **Enviar**,
 quedan preparados y el panel pide una **última confirmación con el precio real**; solo entonces se
 pulsa una vez Pedir (Yango) u Ofrece tu precio (inDrive), y solo si la pantalla coincide con lo
 confirmado. Uber (Siguiente) y la confirmación por API siguen siendo manuales.
+
+## Novedades de la versión 0.6.0
+
+- **Pedido por coordenadas o Google Maps:** en "Importar pedidos" → *Pedido por coordenadas o
+  enlace de Google Maps* se escribe el comercio y el cliente como `lat, lon`, enlace largo de
+  Google Maps o enlace corto (`maps.app.goo.gl`, que el servidor abre en Google para leer las
+  coordenadas). En el JSON también se aceptan `from_location` / `to_location` con esos formatos.
+- **Dos celulares (A72, A26…):** selector *Celular en uso* en "Celular remoto"; se recuerda en
+  `database\dispositivo.txt`. Errores de ADB claros (más de un celular, sin autorizar, sin cable…).
+- **Escritura de los dos campos de Yango más robusta:** se escribe por partes, se verifica que
+  quede idéntico al mensaje del pedido y, si no, se borra y se reescribe una vez. Si sigue mal,
+  se detiene sin pedir nada.
+- **Anuncios de Yango:** si una promoción tapa la pantalla se cierra con su botón ("Cerrar",
+  "Ahora no", "Omitir"…), solo si no hay ninguna palabra de confirmación o pago en pantalla.
+- **Visor del celular sin congelarse:** cada captura tiene 10 s como máximo; se conserva la
+  última imagen con su antigüedad y se reintenta solo.
+- **Etapas de la solicitud:** Preparado → Solicitud enviada (sin confirmar) → Confirmada.
+  Un resultado desconocido nunca se repite solo.
+- **Enlace de seguimiento:** se guarda si aparece en la pantalla de la app o si el operador lo
+  pega; se muestra con *Copiar enlace*. Nunca se inventa.
+- **Registro de operaciones y precios:** por pedido y etapa (precio del JSON, cotizado, final,
+  diferencia, distancia, celular, duración, reintentos, error, seguimiento). Se ve en el
+  comparador, va en el JSON de cierres y se descarga en CSV.
+- **Delivery Agent:** si la APK no está compilada o no se instala, se avisa una vez y se sigue con
+  ADB normal (sin reintentos).
+- Panel más limpio: herramientas de diagnóstico en *Herramientas avanzadas*.
 
 ## Novedades de la versión 0.5.2
 
@@ -90,6 +116,7 @@ superior. `.gitignore` impide subirlos por error.
 | `agent.cjs`, `agent-android/` | Conexión con Delivery Agent y su código Kotlin. |
 | `adb.cjs`, `ocr.cjs`, `tools/ocr.ps1` | ADB con tiempo límite y reconexión, y OCR de Windows. |
 | `automation-log.cjs` | Registro de la automatización (comandos y proveedores, sin datos personales). |
+| `operations.cjs` | Registro de operaciones y precios por etapa, y enlaces de seguimiento. |
 | `diagnostico.cjs` | Medición de tiempos en el celular real. |
 | `ejemplos/` | Plantilla de configuración de la API de Yango. |
 | `postman/` | Colección para probar la API oficial de Yango a mano (sin token). |
@@ -103,13 +130,26 @@ superior. `.gitignore` impide subirlos por error.
    variable `YANGO_ADB`.
 3. **Código.** Clona o copia el repositorio en `D:\YangoBridge\web`.
 4. **No hace falta `npm install`**: el proyecto no tiene dependencias.
-5. **Prueba la instalación** desde `D:\YangoBridge\web`:
+5. **Delivery Agent (opcional):** la APK no viene en el repositorio; compílala una vez (ver
+   *Delivery Agent* más abajo). Sin ella el sistema funciona con ADB normal, algo más lento.
+6. **Prueba la instalación** desde `D:\YangoBridge\web`:
 
    ```powershell
    Get-ChildItem test-*.cjs | ForEach-Object { node $_.Name }
    ```
 
    Cada prueba imprime una línea con **OK**. No usan el celular ni la base real.
+
+### Actualizar a una versión nueva
+
+1. Detén el servidor (`Ctrl+C`).
+2. En `D:\YangoBridge\web`: `git pull` (o reemplaza la carpeta por la nueva copia).
+3. Si cambió `agent-android\`, vuelve a compilar la APK y desinstala la anterior del celular:
+   `adb uninstall bo.deliverybridge.agent` (el servidor instala la nueva al cotizar).
+4. Ejecuta las pruebas (paso 6) y vuelve a iniciar con `node server.cjs`.
+
+La base de datos, los respaldos y los registros (`D:\YangoBridge\database`, `backups`, `logs`)
+no se tocan al actualizar; las tablas nuevas se crean solas.
 
 ### API de Yango Delivery (opcional)
 
@@ -138,7 +178,7 @@ Variables de entorno opcionales (defínelas antes de arrancar, por ejemplo
 
 | Variable | Por defecto | Uso |
 |---|---|---|
-| `YANGO_DEVICE` | el único conectado | Serial del celular (`adb devices`). Obligatoria si hay más de un dispositivo o emulador. |
+| `YANGO_DEVICE` | el elegido en el panel o el único conectado | Serial del celular (`adb devices`). Con dos celulares, elígelo en *Celular en uso* (o define esta variable). |
 | `YANGO_ADB` | `..\android-sdk\platform-tools\adb.exe` | Ruta de `adb.exe`. |
 | `YANGO_AGENTE` | encendido | `no`: las lecturas al cotizar vuelven a ADB (sin Delivery Agent). |
 | `YANGO_DETECTOR` | encendido | `off`: desactiva el detector de uso manual. |
@@ -194,9 +234,13 @@ lectura**:
 
    Si Gradle no encuentra el SDK, crea `local.properties` con `sdk.dir=` y la ruta del SDK de
    Android. Ese archivo no se sube.
-2. **Uso.** Está activado por defecto (para apagarlo: `$env:YANGO_AGENTE = 'no'`).
-   - El servidor instala la APK si falta, la inicia al cotizar y la detiene antes de preparar.
-   - Si el agente falla, vuelve solo a ADB.
+2. **Resultado:** `agent-android\app\build\outputs\apk\debug\app-debug.apk`.
+3. **Uso.** Está activado por defecto (para apagarlo: `$env:YANGO_AGENTE = 'no'`).
+   - El servidor instala la APK si falta (en cada celular), la inicia al cotizar y la detiene
+     antes de preparar.
+   - Si la APK no existe o no se puede instalar, lo avisa **una vez** en la consola y en el
+     registro, y sigue con ADB normal sin volver a intentarlo hasta reiniciar.
+   - Si el agente falla durante una lectura, vuelve solo a ADB.
 
 ## Cómo cotizar, solicitar y seguir envíos
 
@@ -252,6 +296,11 @@ lectura**:
    Los respaldos contienen datos de clientes: guárdalos en un lugar seguro.
 
 ## Limitaciones actuales
+
+- **Pendiente de validar en el celular (v0.6.0):** escritura de los dos campos en el A72 y el
+  A26, cierre de anuncios reales de Yango, selector de dos celulares, enlaces cortos de Google
+  Maps y la pantalla de Yango después de "Pedir" (para leer el enlace de seguimiento). El
+  enlace de seguimiento se pega a mano hasta que se valide dónde lo muestra Yango.
 
 - **Un celular, en serie.** Los proveedores del celular se cotizan uno tras otro. Tiempos medidos
   por proveedor:

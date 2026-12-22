@@ -76,7 +76,8 @@ function createTouchGuard({ adb, serial, spawn = nodeSpawn, now = Date.now, log 
 
   function launch() {
     if (!active) return;
-    const args = serial ? ['-s', serial, 'shell', 'getevent', '-l'] : ['shell', 'getevent', '-l'];
+    const s = typeof serial === 'function' ? serial() : serial; // puede cambiar desde el panel
+    const args = s ? ['-s', s, 'shell', 'getevent', '-l'] : ['shell', 'getevent', '-l'];
     try {
       child = spawn(adb, args, { windowsHide: true });
     } catch (e) {
@@ -133,7 +134,9 @@ function createTouchGuard({ adb, serial, spawn = nodeSpawn, now = Date.now, log 
   function wrap(run, since) {
     const wrapped = async args => {
       if (touchedSince(since))
-        throw new InterferenceError('Se usó el celular a mano durante la consulta. Se detuvo para no interferir.');
+        throw new InterferenceError(
+          'Se usó el celular a mano durante la consulta. Se detuvo para no interferir.'
+        );
       return run(args);
     };
     Object.defineProperty(wrapped, 'fastReads', { get: () => !!run.fastReads });
@@ -146,7 +149,14 @@ function createTouchGuard({ adb, serial, spawn = nodeSpawn, now = Date.now, log 
     last_device: lastDevice
   });
 
-  return { start, stop, recentlyUsed, touchedSince, wrap, status, _parse: createParser };
+  /** Vuelve a escuchar (p. ej. tras elegir otro celular en el panel). */
+  function restart() {
+    stop();
+    lastTouch = 0;
+    start();
+  }
+
+  return { start, stop, restart, recentlyUsed, touchedSince, wrap, status, _parse: createParser };
 }
 
 module.exports = { createTouchGuard, createParser, InterferenceError, IGNORED };

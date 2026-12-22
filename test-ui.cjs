@@ -53,7 +53,19 @@ const mock = states => {
   m = mock([home, ...Array(6).fill(home)]);
   r = await openAndQuote(m.run, 'https://yango.go.link/route', s => s, { pause: async () => {} });
   assert.equal(r.quote, null);
-  console.log('UI fixtures: category, prices, stale route and missing UI OK');
+  // Anuncios: se cierra solo con UN botón de cierre conocido y sin palabras
+  // de confirmación (Pedir, Destinatario…) en pantalla.
+  {
+    const { promoClose, nodes } = require('./yango-ui.cjs');
+    const n = (label, extra = '') =>
+      `<node package="com.yandex.yango" text="${label}" content-desc="" clickable="true" enabled="true" bounds="[100,100][500,200]" ${extra}/>`;
+    const scr = (...x) => nodes('<hierarchy>' + x.join('') + '</hierarchy>');
+    assert.equal(promoClose(scr(n('¡Nueva promo!'), n('Ahora no'))).label, 'ahora no');
+    assert.equal(promoClose(scr(n('Oferta'), n('Cerrar'), n('Pedir'))), null);
+    assert.equal(promoClose(scr(n('Sin número de apartamento'), n('Cerrar'))), null);
+    assert.equal(promoClose(scr(n('Cerrar'), n('Omitir'))), null); // dos botones: no se adivina
+  }
+  console.log('UI fixtures: category, prices, stale route, missing UI and promos OK');
 })().catch(e => {
   console.error(e);
   process.exitCode = 1;

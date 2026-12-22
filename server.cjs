@@ -55,7 +55,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { parseOrders, normalize } = require('./importer.cjs');
+const { parseOrders, normalize, isShortMapsLink } = require('./importer.cjs');
 const { openAndQuote } = require('./yango-ui.cjs');
 const { prepareDetails, render, requestOrder, textForAdb } = require('./yango-details.cjs');
 const indrive = require('./providers/indrive.cjs');
@@ -63,6 +63,7 @@ const { DatabaseSync } = require('node:sqlite');
 const reports = require('./reports.cjs');
 const quotes = require('./quotes.cjs');
 const orderLog = require('./order-log.cjs');
+const operations = require('./operations.cjs');
 const yangoApi = require('./providers/yango-api.cjs');
 const envios = require('./yango-envios.cjs');
 const yango = require('./providers/yango.cjs');
@@ -77,7 +78,16 @@ const root = path.resolve(__dirname, '..');
 // variables de entorno YANGO_ADB y YANGO_DEVICE.
 const adb = process.env.YANGO_ADB || path.join(root, 'android-sdk', 'platform-tools', 'adb.exe');
 // Serie del celular: sin YANGO_DEVICE, ADB usa el único conectado.
-const serial = process.env.YANGO_DEVICE || '';
+// Celular en uso: YANGO_DEVICE, el último elegido en el panel (archivo
+// database\dispositivo.txt) o, si no hay, el único conectado. Se puede cambiar
+// desde "Celular remoto" (A72, A26…) sin reiniciar el servidor.
+const deviceFile = path.join(root, 'database', 'dispositivo.txt');
+let device = process.env.YANGO_DEVICE || '';
+if (!device)
+  try {
+    device = fs.readFileSync(deviceFile, 'utf8').trim();
+  } catch {}
+const serial = () => device;
 // Solo escucha en 127.0.0.1: no es accesible desde otros equipos de la red.
 const port = 3000,
   host = '127.0.0.1';
@@ -117,6 +127,7 @@ reports.installAudit(db);
 // Historial de cotizaciones por proveedor (tabla provider_quotes, en quotes.cjs).
 quotes.installQuotes(db);
 orderLog.installLog(db);
+operations.init(db); // registro de operaciones y precios + enlaces de seguimiento
 envios.installClaims(db);
 
 // Registro de errores: D:\YangoBridge\logs\bridge-AAAA-MM-DD.log (un archivo por día).
@@ -203,15 +214,27 @@ const payments = ['Sin definir', 'Efectivo', 'QR', 'Tarjeta'];
  */
 const list = () => {
   const snapshots = quotes.quoteSnapshots(db);
+  // Última etapa del proceso de cada pedido (registro de operaciones).
+  const stages = {};
+  for (const o of db
+    .prepare(
+      "SELECT order_id,stage,result FROM operations WHERE id IN (SELECT MAX(id) FROM operations WHERE stage IN ('preparacion','solicitud') GROUP BY order_id)"
+    )
+    .all())
+    stages[o.order_id] =
+      o.stage === 'preparacion' && o.result === 'preparado' ? 'preparado' : o.result;
   return db
     .prepare(
-      'SELECT s.*, i.source_status, i.eligible, i.metadata, q.data AS live_quote FROM shipments s LEFT JOIN imported_orders i ON s.order_id=i.order_id LEFT JOIN live_quotes q ON q.order_id=s.order_id ORDER BY s.id DESC'
+      'SELECT s.*, i.source_status, i.eligible, i.metadata, q.data AS live_quote, t.url AS tracking_url FROM shipments s LEFT JOIN imported_orders i ON s.order_id=i.order_id LEFT JOIN live_quotes q ON q.order_id=s.order_id LEFT JOIN tracking_links t ON t.order_id=s.order_id ORDER BY s.id DESC'
     )
     .all()
     .map(r => ({
       ...r,
       quote_snapshot: snapshots[r.order_id] || null,
-      forceable: !!r.metadata && isForceable(r) && canSend(r, true)
+      forceable: !!r.metadata && isForceable(r) && canSend(r, true),
+      // Precio de delivery del JSON (referencia, nunca cotización) y etapa del proceso.
+      json_cents: r.metadata ? operations.jsonCents(JSON.parse(r.metadata)) : null,
+      process_stage: stages[r.order_id] || null
     }));
 };
 
@@ -244,6 +267,59 @@ function canSend(r, force = false) {
 function isForceable(r) {
   return !r.eligible && !!r.metadata;
 }
+/**
+ * Expande un enlace CORTO de Google Maps (maps.app.goo.gl) siguiendo sus
+ * redirecciones (máx. 5, 6 s en total) hasta el enlace largo, que sí tiene
+ * coordenadas. Solo se consulta a Google el propio enlace de Google; no se
+ * envía ningún otro dato. Devuelve el enlace largo o lanza un error claro.
+ */
+async function expandMapsLink(link) {
+  let url = link;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 6000);
+  try {
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(url, { redirect: 'manual', signal: ctl.signal });
+      const next = r.headers.get('location');
+      if (!next) break;
+      url = new URL(next, url).href;
+      // Página de consentimiento de Google: el destino real va en "continue".
+      const cont = new URL(url).searchParams.get('continue');
+      if (/consent\.google\./.test(url) && cont) url = cont;
+      if (!isShortMapsLink(url)) break;
+    }
+  } catch (e) {
+    throw Error(
+      'No se pudo abrir el enlace corto de Google Maps (' +
+        (e.name === 'AbortError' ? 'sin respuesta' : e.message) +
+        '). Pega las coordenadas o el enlace largo.'
+    );
+  } finally {
+    clearTimeout(t);
+  }
+  if (isShortMapsLink(url))
+    throw Error('El enlace corto de Google Maps no llevó a una ubicación. Pega las coordenadas.');
+  return url;
+}
+/** Expande en el lugar los enlaces cortos de origen/destino de cada pedido. */
+async function resolveShortLinks(orders) {
+  const keys = [
+    'from_location',
+    'fromLocation',
+    'origen',
+    'merchant_location',
+    'from_maps',
+    'to_location',
+    'toLocation',
+    'destino',
+    'to_maps'
+  ];
+  for (const o of orders)
+    if (o && typeof o === 'object')
+      for (const k of keys)
+        if (isShortMapsLink(o[k])) o[k] = await expandMapsLink(String(o[k]).trim());
+}
+
 /** Lee un texto: recorta espacios, limita a n caracteres y puede exigir que no esté vacío. */
 function str(v, n, required = false) {
   if (typeof v !== 'string') v = '';
@@ -302,6 +378,40 @@ const automationLog = createAutomationLog({ dir: logDir });
 indrive.useLearnedFile(path.join(root, 'database', 'indrive-recogidas.json'));
 const baseAdb = createAdb({ adb, serial });
 const runAdb = automationLog.wrap(baseAdb, 'adb');
+// ADB sin celular elegido (para listar los dispositivos conectados).
+const listAdb = createAdb({ adb, serial: '' });
+/** Modelo de cada celular (getprop), para registros y para el panel. */
+const models = new Map();
+async function deviceModel() {
+  if (!device) return null;
+  if (!models.has(device))
+    models.set(
+      device,
+      (await runAdb(['shell', 'getprop', 'ro.product.model']).catch(() => Buffer.from('')))
+        .toString()
+        .trim() || null
+    );
+  return models.get(device);
+}
+/** "Modelo (serie)" del celular en uso, para el registro de operaciones. */
+async function deviceLabel() {
+  const m = await deviceModel().catch(() => null);
+  return [m, device].filter(Boolean).join(' · ') || 'único conectado';
+}
+/** Celulares conectados: [{ serial, state, model }] (de `adb devices -l`). */
+async function listDevices() {
+  const out = (await listAdb(['devices', '-l'])).toString();
+  return out
+    .split(/\r?\n/)
+    .slice(1)
+    .map(l => l.trim())
+    .filter(Boolean)
+    .map(l => {
+      const [s, state] = l.split(/\s+/);
+      const model = (l.match(/\bmodel:(\S+)/) || [])[1] || null;
+      return { serial: s, state, model: model && model.replace(/_/g, ' ') };
+    });
+}
 
 /**
  * Detector de uso manual (touch-guard.cjs): escucha la pantalla táctil y los
@@ -310,7 +420,8 @@ const runAdb = automationLog.wrap(baseAdb, 'adb');
  * Desactivar: $env:YANGO_DETECTOR = "off".
  */
 const touchGuard = createTouchGuard({ adb, serial });
-if ((process.env.YANGO_DETECTOR || '').toLowerCase() !== 'off') touchGuard.start();
+const DETECTOR_ON = (process.env.YANGO_DETECTOR || '').toLowerCase() !== 'off';
+if (DETECTOR_ON) touchGuard.start();
 process.on('exit', () => touchGuard.stop());
 const BUSY_PHONE =
   'El celular se está usando a mano. Espera a que esté libre (8 s sin tocarlo) y vuelve a intentar.';
@@ -654,6 +765,28 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ¿El celular está conectado y autorizado? (adb get-state → "device")
+    // Registro de operaciones y precios: JSON (por pedido o todos) o CSV.
+    if (req.method === 'GET' && p === '/api/operations')
+      return send(200, {
+        operations: operations.list(db, u.searchParams.get('order_id') || null, 500)
+      });
+    if (req.method === 'GET' && p === '/api/operations/csv') {
+      res.setHeader('Content-Disposition', 'attachment; filename="operaciones.csv"');
+      return send(
+        200,
+        operations.csv(operations.list(db, null, 100000)),
+        'text/csv; charset=utf-8'
+      );
+    }
+
+    // Celulares conectados y el que está en uso (A72, A26…).
+    if (req.method === 'GET' && p === '/api/devices')
+      return send(200, {
+        selected: device,
+        model: await deviceModel().catch(() => null),
+        devices: await listDevices()
+      });
+
     if (req.method === 'GET' && p === '/api/status') {
       const out = (await runAdb(['get-state'])).toString().trim();
       // manual_use: detector de uso manual (último toque físico, sin datos de la pantalla).
@@ -748,6 +881,32 @@ const server = http.createServer(async (req, res) => {
       fail('Formato invalido.', 415);
     const b = await body(req);
 
+    // --- Elegir el celular en uso ----------------------------------------
+    // Solo si no hay una automatización en curso. Se detiene el agente y se
+    // reinicia el detector de uso manual para el nuevo celular.
+    if (p === '/api/devices/select') {
+      const s = str(b.serial, 80, true);
+      if (busy) fail('Espera a que termine el comando de Android.', 409);
+      const found = (await listDevices()).find(d => d.serial === s);
+      if (!found) fail('Ese celular no está conectado.', 404);
+      if (found.state !== 'device')
+        fail(
+          'El celular no está listo (' +
+            found.state +
+            '): desbloquéalo y autoriza la depuración USB.',
+          409
+        );
+      if (agent.isReady()) await agent.stop();
+      device = s;
+      screenSize = null;
+      if (DETECTOR_ON) touchGuard.restart();
+      try {
+        fs.writeFileSync(deviceFile, s);
+      } catch {}
+      automationLog.note('[dispositivo] en uso: ' + (found.model || s));
+      return send(200, { ok: true, selected: s, model: found.model });
+    }
+
     // --- Respaldo manual de la base --------------------------------------
     if (p === '/api/reports/backup') {
       if (busy) fail('Espera que termine la preparacion.', 409);
@@ -778,6 +937,12 @@ const server = http.createServer(async (req, res) => {
         fail(e.message);
       }
       if (!orders.length || orders.length > 100) fail('Importa entre 1 y 100 pedidos por lote.');
+      // Enlaces cortos de Google Maps → enlace largo con coordenadas.
+      try {
+        await resolveShortLinks(orders);
+      } catch (e) {
+        fail(e.message, 422);
+      }
       // Contadores y listas para el resumen que se muestra al usuario.
       let imported = 0,
         updated = 0,
@@ -1051,6 +1216,20 @@ const server = http.createServer(async (req, res) => {
                 (q.status !== 'ok' && q.message ? ' · ' + q.message : '')
             );
           if (q.status === 'error') logError(q.provider + ' ' + id, q.message);
+          if (q.status !== 'no_configurado' && q.provider !== 'estimacion')
+            operations.record(db, {
+              order_id: id,
+              stage: 'cotizacion',
+              result: q.status,
+              provider: q.provider,
+              meta,
+              quote_cents: q.price_cents,
+              distance_m: r.distance_m,
+              status: current.status,
+              device: await deviceLabel(),
+              duration_ms: q.duration_ms,
+              error: q.status === 'ok' ? null : q.message
+            });
         }
         const y = results.find(q => q.provider === 'yango');
         if (y?.status === 'ok' && !y.reused && y.raw?.quote)
@@ -1447,6 +1626,17 @@ const server = http.createServer(async (req, res) => {
               'preparado',
               `Formulario de Yango listo (destinatario Yo, mensajes verificados), Bs ${(details.price / 100).toFixed(2)}. Falta pulsar Pedir.`
             );
+            operations.record(db, {
+              order_id: id,
+              stage: 'preparacion',
+              result: 'preparado',
+              provider: 'yango',
+              meta,
+              quote_cents: details.price,
+              status: 'Cotizado',
+              device: await deviceLabel(),
+              duration_ms: details.timings?.total
+            });
             prepared = {
               price: details.price,
               recipient: details.recipient,
@@ -1458,6 +1648,17 @@ const server = http.createServer(async (req, res) => {
             // Si falla el formulario, la cotización ya quedó guardada; solo se avisa.
             logError('preparar ' + id, e);
             orderLog.logEvent(db, id, 'error', 'Preparación en Yango incompleta: ' + e.message);
+            operations.record(db, {
+              order_id: id,
+              stage: 'preparacion',
+              result: 'error',
+              provider: 'yango',
+              meta,
+              quote_cents: result.quote?.moto,
+              status: current.status,
+              device: await deviceLabel(),
+              error: e.message
+            });
             detailsWarning = 'Cotización guardada, pero preparación incompleta: ' + e.message;
           }
         } else if (wantsDetails && !canSend(current, force))
@@ -1549,6 +1750,24 @@ const server = http.createServer(async (req, res) => {
         }
         // --- request ---
         let done;
+        const t0 = Date.now(),
+          meta = JSON.parse(r.metadata),
+          // Intentos anteriores de solicitud de este pedido (para "reintentos").
+          tries = db
+            .prepare("SELECT COUNT(*) AS n FROM operations WHERE order_id=? AND stage='solicitud'")
+            .get(id).n;
+        const op = extra =>
+          operations.record(db, {
+            order_id: id,
+            stage: 'solicitud',
+            provider: providerId,
+            meta,
+            final_cents: expected,
+            distance_m: r.distance_m,
+            duration_ms: Date.now() - t0,
+            retries: tries,
+            ...extra
+          });
         try {
           done =
             providerId === 'yango'
@@ -1568,6 +1787,13 @@ const server = http.createServer(async (req, res) => {
           );
           if (e.tapped)
             setSendStatus(id, r.status, 'En revisión', 'botón pulsado sin confirmar el cambio');
+          // Resultado DESCONOCIDO si el botón se pulsó: nunca se repite solo.
+          op({
+            result: e.tapped ? 'enviada_sin_confirmar' : 'error',
+            status: e.tapped ? 'En revisión' : r.status,
+            device: await deviceLabel(),
+            error: e.message
+          });
           fail(e.message, 422);
         }
         const file = done.xml ? saveDiagnostic(id, providerId, done.xml) : null;
@@ -1576,6 +1802,18 @@ const server = http.createServer(async (req, res) => {
         const next = providerId === 'yango' ? 'Solicitado' : 'En revisión';
         const label = providerId === 'yango' ? 'Pedir' : 'Ofrece tu precio';
         setSendStatus(id, r.status, next, `${label} pulsado`);
+        // Enlace de seguimiento: solo si la pantalla siguiente muestra uno REAL.
+        const trackingUrl = operations.findTrackingUrl(done.after);
+        if (trackingUrl) operations.saveTracking(db, id, trackingUrl, 'pantalla');
+        // Etapas: preparado → solicitud enviada (botón pulsado) → confirmado
+        // (Yango dejó el formulario y pasó a buscar repartidor).
+        const stage = providerId === 'yango' ? 'confirmada' : 'enviada_sin_confirmar';
+        op({
+          result: stage,
+          status: next,
+          device: await deviceLabel(),
+          tracking_url: trackingUrl
+        });
         orderLog.logEvent(
           db,
           id,
@@ -1588,6 +1826,8 @@ const server = http.createServer(async (req, res) => {
         return send(200, {
           ok: true,
           status: next,
+          stage,
+          tracking_url: trackingUrl,
           after: done.after,
           left: done.left !== false,
           diagnostic: file
@@ -1596,6 +1836,32 @@ const server = http.createServer(async (req, res) => {
         busy = false;
       }
     }
+    // --- Enlace de seguimiento (lo pega el operador desde la app) ----------
+    // Solo https. Se guarda con el pedido y en el registro de operaciones.
+    if (p === '/api/orders/tracking') {
+      const id = str(b.order_id, 80, true),
+        url = operations.cleanUrl(b.url);
+      if (!url) fail('Enlace no válido: debe empezar por https:// y no tener espacios.');
+      const r = db
+        .prepare(
+          'SELECT s.status,s.distance_m,i.metadata FROM shipments s LEFT JOIN imported_orders i ON i.order_id=s.order_id WHERE s.order_id=?'
+        )
+        .get(id);
+      if (!r) fail('Pedido no encontrado.', 404);
+      operations.saveTracking(db, id, url, 'operador');
+      orderLog.logEvent(db, id, 'seguimiento', 'Enlace de seguimiento guardado: ' + url);
+      operations.record(db, {
+        order_id: id,
+        stage: 'seguimiento',
+        result: 'guardado',
+        meta: r.metadata ? JSON.parse(r.metadata) : null,
+        distance_m: r.distance_m,
+        status: r.status,
+        tracking_url: url
+      });
+      return send(200, { ok: true, url });
+    }
+
     // --- Crear o editar un registro desde el formulario manual -------------
     // Con id → editar ese registro; sin id → crear uno nuevo.
     // A un pedido importado no se le puede cambiar el ID de orden.
@@ -1715,7 +1981,7 @@ const server = http.createServer(async (req, res) => {
 // ---------------------------------------------------------------------------
 server.listen(port, host, () =>
   console.log(
-    `Yango Bridge: ${base}\nSQLite: ${dbPath}\nDispositivo: ${serial || 'el único conectado'}\n` +
+    `Yango Bridge: ${base}\nSQLite: ${dbPath}\nDispositivo: ${device || 'el único conectado'}\n` +
       `Yango: tariffClass=${yango.config.tariffClass}, modo ${yango.config.fast ? 'rapido' : 'seguro'}\n` +
       'Solo acceso local. Ctrl+C para cerrar.'
   )

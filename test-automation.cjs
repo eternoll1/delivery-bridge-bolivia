@@ -38,7 +38,11 @@ function fakeExec(script) {
   ]);
   let run = createAdb({ adb: 'adb', serial: 'S1', exec: f.exec });
   assert.strictEqual(String(await run(['shell', 'input', 'tap', '1', '2'])), 'listo');
-  assert.deepStrictEqual(f.calls, ['-s S1 shell input tap 1 2', '-s S1 wait-for-device', '-s S1 shell input tap 1 2']);
+  assert.deepStrictEqual(f.calls, [
+    '-s S1 shell input tap 1 2',
+    '-s S1 wait-for-device',
+    '-s S1 shell input tap 1 2'
+  ]);
 
   // Tiempo agotado: NO se repite.
   f = fakeExec([{ err: Object.assign(new Error('timeout'), { killed: true }), stderr: '' }]);
@@ -52,7 +56,21 @@ function fakeExec(script) {
     { err: new Error('timeout') }
   ]);
   run = createAdb({ adb: 'adb', serial: 'S1', exec: f.exec });
-  await assert.rejects(run(['shell', 'ls']), /ADB no responde/);
+  await assert.rejects(run(['shell', 'ls']), /No hay celular conectado/);
+  // Mensajes claros según lo que respondió adb (A72 + A26 conectados, sin autorizar…).
+  {
+    const { explainAdb } = require('./adb.cjs');
+    assert.match(
+      explainAdb('error: more than one device/emulator', new Error('x'), 12000),
+      /más de un celular/
+    );
+    assert.match(explainAdb('error: device unauthorized.', new Error('x'), 12000), /autorizó/);
+    assert.match(
+      explainAdb('', Object.assign(new Error('spawn'), { code: 'ENOENT' }), 12000),
+      /adb\.exe/
+    );
+    assert.match(explainAdb('', Object.assign(new Error('t'), { killed: true }), 12000), /12 s/);
+  }
   assert.strictEqual(f.calls.length, 2);
 
   // --- 2. Registro de la automatización ---------------------------------------
@@ -61,7 +79,10 @@ function fakeExec(script) {
     'shell input text (15 caracteres)'
   );
   // Forma real de android-ui typeText: una sola cadena con comillas.
-  assert.strictEqual(summarize(['shell', "input text 'Avenida%sGerman%sBusch%s6'"]), 'shell input text (22 caracteres)');
+  assert.strictEqual(
+    summarize(['shell', "input text 'Avenida%sGerman%sBusch%s6'"]),
+    'shell input text (22 caracteres)'
+  );
   const written = [];
   const log = createAutomationLog({
     dir: 'X',
@@ -80,7 +101,10 @@ function fakeExec(script) {
   await assert.rejects(traced(['shell', 'falla']));
   assert.strictEqual(written.length, 2);
   assert.strictEqual(written[0][0], 'X/automatizacion-2026-12-17.log');
-  assert.match(written[0][1], /^2026-12-17 10:00:00\.000 \[adb\] shell input text \(11 caracteres\) · \d+ ms\n$/);
+  assert.match(
+    written[0][1],
+    /^2026-12-17 10:00:00\.000 \[adb\] shell input text \(11 caracteres\) · \d+ ms\n$/
+  );
   assert.ok(!written[0][1].includes('Secreta'));
   assert.match(written[1][1], /ERROR: ADB no responde/);
 
@@ -106,9 +130,38 @@ function fakeExec(script) {
   assert.strictEqual(snap.provider, 'uber');
   assert.strictEqual(snap.price_cents, 400);
   assert.strictEqual(snap.at, '2026-12-17T14:00:30.000Z');
-  assert.deepStrictEqual(snap.prices.map(p => p.provider + ' ' + p.price_cents), ['uber 400', 'yango 600']);
+  assert.deepStrictEqual(
+    snap.prices.map(p => p.provider + ' ' + p.price_cents),
+    ['uber 400', 'yango 600']
+  );
 
-  console.log('Automatización: reconexión de ADB, registro sin datos personales y foto de cotización OK');
+  // Delivery Agent: si no se puede instalar, se avisa UNA vez y no se reintenta.
+  {
+    const { createAgent } = require('./agent.cjs');
+    const calls = [];
+    const logs = [];
+    const run = async args => {
+      calls.push(args.join(' '));
+      if (args[0] === 'install') throw new Error('INSTALL_FAILED_TEST');
+      return Buffer.from(''); // sin instrumentación instalada
+    };
+    const ag = createAgent({ adb: 'adb', serial: () => 'S1', run, log: m => logs.push(m) });
+    const apk = require('./agent.cjs').apkExists();
+    assert.strictEqual(await ag.start(), false);
+    const n = calls.length;
+    assert.strictEqual(await ag.start(), false); // segunda vez: sin comandos nuevos
+    assert.strictEqual(calls.length, n);
+    assert.ok(ag.status().no_disponible);
+    // Con la APK presente se intentó instalar; sin ella, ni siquiera se intenta.
+    assert.strictEqual(
+      calls.some(c => c.startsWith('install')),
+      apk
+    );
+  }
+
+  console.log(
+    'Automatización: reconexión de ADB, registro sin datos personales y foto de cotización OK'
+  );
 })().catch(e => {
   console.error(e);
   process.exit(1);

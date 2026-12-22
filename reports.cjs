@@ -176,20 +176,34 @@ function buildReport(db, p) {
   // Última elección de proveedor de cada pedido (tabla de quotes.cjs, v0.4.1).
   // Si la tabla aún no existe (bases o pruebas antiguas), no hay elecciones.
   const choices = {};
-  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_choices'").get())
-    for (const c of db.prepare('SELECT * FROM provider_choices ORDER BY id').all()) choices[c.order_id] = c;
+  if (
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_choices'").get()
+  )
+    for (const c of db.prepare('SELECT * FROM provider_choices ORDER BY id').all())
+      choices[c.order_id] = c;
   const rows = all
     .filter(r => (p.basis === 'activity' ? active.has(r.order_id) : within(r.created_at, p)))
     .map(r => ({
       ...r,
       metadata: parse(r.metadata),
       live_quote: parse(r.live_quote),
-      choice: choices[r.order_id] ? { ...choices[r.order_id], options: parse(choices[r.order_id].options) } : null
+      choice: choices[r.order_id]
+        ? { ...choices[r.order_id], options: parse(choices[r.order_id].options) }
+        : null
     }));
   const ids = new Set(rows.map(r => r.order_id));
   const selectedEvents = events
     .filter(e => ids.has(e.order_id))
     .map(e => ({ ...e, before_json: parse(e.before_json), after_json: parse(e.after_json) }));
+  // Registro de operaciones y precios (operations.cjs) de los pedidos del periodo.
+  const ops = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operations'")
+    .get()
+    ? db
+        .prepare('SELECT * FROM operations ORDER BY id')
+        .all()
+        .filter(o => ids.has(o.order_id) && within(o.at, p))
+    : [];
   const finals = rows.filter(r => r.final_cents !== null);
   return {
     period: p,
@@ -202,10 +216,12 @@ function buildReport(db, p) {
       final_count: finals.length,
       final_cents: finals.reduce((s, r) => s + r.final_cents, 0),
       distance_m: rows.reduce((s, r) => s + (r.distance_m || 0), 0),
-      events: selectedEvents.length
+      events: selectedEvents.length,
+      operations: ops.length
     },
     records: rows,
-    events: selectedEvents
+    events: selectedEvents,
+    operations: ops
   };
 }
 

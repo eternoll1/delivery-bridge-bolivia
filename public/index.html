@@ -20,7 +20,11 @@
       </div>
       <div class="header-actions">
         <!-- Avisos de cambio de estado del repartidor (notificación + sonido) -->
-        <button id="notifyToggle" class="secondary" title="Avisar cuando cambie el estado de un envío">
+        <button
+          id="notifyToggle"
+          class="secondary"
+          title="Avisar cuando cambie el estado de un envío"
+        >
           🔔 Activar avisos
         </button>
         <span id="status" class="pill">Comprobando Android…</span>
@@ -59,17 +63,39 @@
             ><button id="importOrders">Importar y comparar</button>
           </div>
           <p id="importResult" role="status" class="hint"></p>
-          <label class="check"
-            ><input id="autoPrepare" type="checkbox" /> Flujo anterior: preparar Yango
-            automáticamente al importar (sin comparar)</label
-          >
+          <!-- Pedido sin JSON: coordenadas o enlace de Google Maps del comercio y del cliente -->
+          <details id="quickBox" class="quick-order">
+            <summary>Pedido por coordenadas o enlace de Google Maps</summary>
+            <div class="fields">
+              <label
+                >Comercio (origen)<input
+                  id="quickFrom"
+                  placeholder="-17.7836, -63.1821 o enlace de Google Maps"
+              /></label>
+              <label
+                >Cliente (destino)<input
+                  id="quickTo"
+                  placeholder="-17.7851, -63.1802 o enlace de Google Maps"
+              /></label>
+              <label>Nombre del comercio<input id="quickStore" placeholder="Opcional" /></label>
+              <label>Cliente<input id="quickCustomer" placeholder="Nombre" /></label>
+              <label
+                >Teléfono del cliente<input id="quickPhone" inputmode="tel" placeholder="70000000"
+              /></label>
+              <label
+                >N.º de pedido<input id="quickId" placeholder="Opcional (se genera solo)"
+              /></label>
+            </div>
+            <div class="actions"><button id="quickImport">Cargar y comparar</button></div>
+            <p class="hint">
+              Acepta "lat, lon", enlaces largos de Google Maps y enlaces cortos (maps.app.goo.gl; el
+              servidor los abre en Google para leer las coordenadas).
+            </p>
+          </details>
           <div id="importedList" aria-label="Pedidos importados"></div>
           <p class="hint">
-            Enter o Importar y comparar: guarda el pedido y consulta los precios de todos los
-            proveedores (fase 1). Después eliges el proveedor y se prepara solo ese envío (fase 2).
-            Shift+Enter inserta una línea. Los lotes se guardan y muestran un botón por pedido.
-            Nunca se solicita un repartidor automáticamente. Pedidos históricos o asignados: solo
-            consulta.
+            Enter: importar y cotizar (Shift+Enter: nueva línea). Luego pulsa Enviar en el proveedor
+            elegido; el repartidor solo se pide tras tu última confirmación.
           </p>
         </section>
         <!-- 01 · Comparador de envíos: dos flujos separados (moto / auto) -->
@@ -116,6 +142,43 @@
             </button>
             <span id="shipmentStatus" class="pill"></span>
           </div>
+          <!-- Etapa del proceso, precio del JSON vs cotizado y enlace de seguimiento -->
+          <p id="processInfo" class="hint" hidden></p>
+          <div id="trackingBox" class="tracking" hidden>
+            <span id="trackingText">Seguimiento: aún no disponible.</span>
+            <a id="trackingLink" target="_blank" rel="noopener noreferrer" hidden></a>
+            <button id="copyTracking" class="secondary" hidden>Copiar enlace</button>
+            <input
+              id="trackingInput"
+              type="url"
+              placeholder="Pega aquí el enlace de seguimiento de la app"
+            />
+            <button id="saveTracking" class="secondary">Guardar enlace</button>
+          </div>
+          <!-- Registro de operaciones (precios, tiempos, celular y errores) -->
+          <details id="opsBox">
+            <summary>Historial de operaciones</summary>
+            <div class="table-wrap">
+              <table class="ops">
+                <thead>
+                  <tr>
+                    <th>Fecha</th>
+                    <th>Etapa</th>
+                    <th>Resultado</th>
+                    <th>Proveedor</th>
+                    <th>JSON</th>
+                    <th>Cotizado</th>
+                    <th>Final</th>
+                    <th>Dif.</th>
+                    <th>Celular</th>
+                    <th>s</th>
+                    <th>Error</th>
+                  </tr>
+                </thead>
+                <tbody id="opsList"></tbody>
+              </table>
+            </div>
+          </details>
           <!-- Historial del pedido con fecha y hora -->
           <details id="logBox">
             <summary>Historial del pedido</summary>
@@ -235,21 +298,29 @@
               </p>
               <div class="line"></div>
             </section>
-            <!-- Abrir un enlace de ruta manualmente -->
-            <h2>Abrir una ruta en Yango</h2>
-            <label
-              >Enlace del pedido (opcional)<input
-                id="url"
-                type="url"
-                placeholder="https://yango.go.link/route?…"
-            /></label>
-            <div class="actions">
-              <button id="sample" class="secondary">Cargar ruta de prueba</button
-              ><button id="open">Enviar por Yango</button>
-            </div>
-            <p class="hint">
-              Abre la ruta y busca Envíos y su tarifa. No confirma ninguna solicitud.
-            </p>
+            <!-- Herramientas de diagnóstico (sección secundaria) -->
+            <details class="advanced">
+              <summary>Herramientas avanzadas</summary>
+              <label class="check"
+                ><input id="autoPrepare" type="checkbox" /> Flujo anterior: preparar Yango
+                automáticamente al importar (sin comparar)</label
+              >
+              <!-- Abrir un enlace de ruta manualmente -->
+              <h2>Abrir una ruta en Yango</h2>
+              <label
+                >Enlace del pedido (opcional)<input
+                  id="url"
+                  type="url"
+                  placeholder="https://yango.go.link/route?…"
+              /></label>
+              <div class="actions">
+                <button id="sample" class="secondary">Cargar ruta de prueba</button
+                ><button id="open">Enviar por Yango</button>
+              </div>
+              <p class="hint">
+                Abre la ruta y busca Envíos y su tarifa. No confirma ninguna solicitud.
+              </p>
+            </details>
           </section>
           <!-- 02 · Visor del celular: clic = tocar, arrastrar = deslizar -->
           <section class="panel viewer">
@@ -264,6 +335,11 @@
               Prueba privada: tu teléfono personal puede mostrar notificaciones. No compartas esta
               pantalla ni ingreses datos bancarios aquí.
             </p>
+            <label class="device-pick"
+              >Celular en uso<select id="deviceSelect">
+                <option value="">Buscando…</option>
+              </select></label
+            >
             <div id="screenbox">
               <p id="placeholder">Pantalla pausada</p>
               <img id="screen" alt="Pantalla Android" hidden draggable="false" />
@@ -307,7 +383,8 @@
         <div class="actions">
           <button id="applyReport">Consultar periodo</button
           ><button id="export" class="secondary">Descargar CSV (Excel)</button
-          ><button id="exportJson" class="secondary">Descargar JSON + bitácora</button>
+          ><button id="exportJson" class="secondary">Descargar JSON + bitácora</button
+          ><button id="exportOps" class="secondary">Registro de operaciones (CSV)</button>
         </div>
         <p id="reportStatus" role="status" class="hint"></p>
         <div class="metrics report-metrics">
@@ -370,7 +447,7 @@
     </dialog>
     <!-- PIE DE PÁGINA -->
     <footer>
-      Delivery Bridge Bolivia v0.5.2 · Prototipo independiente, no afiliado a Yango · Solo 127.0.0.1
+      Delivery Bridge Bolivia v0.6.0 · Prototipo independiente, no afiliado a Yango · Solo 127.0.0.1
     </footer>
   </body>
 </html>

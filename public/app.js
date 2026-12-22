@@ -31,14 +31,22 @@ const $ = id => document.getElementById(id),
  * Llama a la API del servidor. Sin data → GET; con data → POST con JSON.
  * Si el servidor responde con error, lanza un Error con su mensaje.
  */
-async function api(p, data) {
+async function api(p, data, { timeoutMs = 0 } = {}) {
+  // timeoutMs > 0: se corta la petición si el servidor no responde a tiempo.
+  const ctl = timeoutMs ? new AbortController() : null;
+  const t = ctl && setTimeout(() => ctl.abort(), timeoutMs);
   const r = await fetch('/api/' + p, {
+    signal: ctl?.signal,
     headers: {
       'X-Bridge-Token': token,
       ...(data === undefined ? {} : { 'Content-Type': 'application/json' })
     },
     ...(data === undefined ? {} : { method: 'POST', body: JSON.stringify(data) })
-  });
+  })
+    .catch(e => {
+      throw e.name === 'AbortError' ? Error('El servidor no respondió a tiempo.') : e;
+    })
+    .finally(() => clearTimeout(t));
   if (!r.ok) {
     let msg = 'Error ' + r.status;
     try {
@@ -319,7 +327,46 @@ async function status() {
     $('status').textContent = 'Android no conectado';
   }
 }
-$('refresh').onclick = status;
+$('refresh').onclick = () => {
+  status();
+  loadDevices();
+};
+
+/** Llena "Celular en uso" con los celulares conectados (A72, A26…). */
+async function loadDevices() {
+  const sel = $('deviceSelect');
+  try {
+    const d = await (await api('devices')).json();
+    sel.replaceChildren();
+    if (!d.devices.length) sel.append(new Option('Ningún celular conectado', ''));
+    else if (!d.selected && d.devices.length > 1) sel.append(new Option('Elige un celular…', ''));
+    for (const x of d.devices) {
+      const label =
+        (x.model || 'Celular') +
+        ' · ' +
+        x.serial +
+        (x.state === 'device' ? '' : ' (' + x.state + ')');
+      sel.append(new Option(label, x.serial, false, x.serial === d.selected));
+    }
+    if (!d.selected && d.devices.length === 1) sel.value = d.devices[0].serial;
+  } catch (e) {
+    sel.replaceChildren(new Option(e.message, ''));
+  }
+}
+$('deviceSelect').onchange = async e => {
+  const serial = e.target.value;
+  if (!serial) return;
+  try {
+    const d = await (await api('devices/select', { serial })).json();
+    msg('Celular en uso: ' + (d.model || serial) + '.');
+    status();
+    refreshScreen();
+  } catch (err) {
+    msg(err.message);
+    loadDevices();
+  }
+};
+loadDevices();
 
 // ---------------------------------------------------------------------------
 // 4. VISOR DEL CELULAR
@@ -351,17 +398,27 @@ function toggle() {
   if (active) frame(generation);
 }
 $('toggle').onclick = toggle;
-/** Reinicia el visor (lo deja encendido) para ver de inmediato la pantalla nueva. */
+/**
+ * Pide una captura nueva de inmediato, SIN ocultar la imagen actual (antes se
+ * reiniciaba el visor y, si la captura tardaba, quedaba en "Cargando…").
+ */
 function refreshScreen() {
-  if (active) toggle();
-  toggle();
+  if (!active) return toggle();
+  generation++;
+  clearTimeout(timer);
+  frame(generation);
 }
+let lastFrameAt = 0, // momento de la última captura recibida
+  frameFails = 0; // capturas fallidas seguidas (para espaciar los reintentos)
 /** Pide una captura, la muestra y programa la siguiente (solo si sigue en el mismo ciclo g). */
 async function frame(g) {
   if (!active || g !== generation) return;
   try {
-    const blob = await (await api('screen')).blob();
+    // Máx. 10 s por captura: si el celular no responde no se queda colgado.
+    const blob = await (await api('screen', undefined, { timeoutMs: 10000 })).blob();
     if (!active || g !== generation) return;
+    lastFrameAt = Date.now();
+    frameFails = 0;
     const next = URL.createObjectURL(blob);
     const old = objectUrl;
     objectUrl = next;
@@ -371,12 +428,19 @@ async function frame(g) {
     if (old) URL.revokeObjectURL(old);
   } catch (e) {
     if (active && g === generation) {
-      img.hidden = true;
+      frameFails++;
+      // Se conserva la última imagen (si hay) y se avisa su antigüedad; el
+      // visor sigue reintentando solo.
+      const age = lastFrameAt ? Math.round((Date.now() - lastFrameAt) / 1000) : null;
       $('placeholder').hidden = false;
-      $('placeholder').textContent = e.message;
+      $('placeholder').textContent =
+        e.message + (age != null ? ` · Última imagen de hace ${age} s.` : '') + ' Reintentando…';
+      if (!lastFrameAt) img.hidden = true;
     }
   } finally {
-    if (active && g === generation) timer = setTimeout(() => frame(g), 900);
+    // Reintentos espaciados si falla seguido (0,9 s → máx. 5 s).
+    if (active && g === generation)
+      timer = setTimeout(() => frame(g), Math.min(900 * 2 ** frameFails, 5000));
   }
 }
 /** Posición del ratón sobre la imagen, en proporción 0-1 (el servidor la pasa a píxeles). */
@@ -525,6 +589,20 @@ async function downloadReport(format) {
 }
 $('export').onclick = () => downloadReport('csv');
 $('exportJson').onclick = () => downloadReport('json');
+// Registro de operaciones y precios (todas las operaciones, CSV para Excel).
+$('exportOps').onclick = async () => {
+  try {
+    const blob = await (await api('operations/csv')).blob(),
+      url = URL.createObjectURL(blob),
+      a = document.createElement('a');
+    a.href = url;
+    a.download = 'operaciones.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) {
+    $('reportStatus').textContent = e.message;
+  }
+};
 // Botón "Crear respaldo SQLite".
 $('backup').onclick = async () => {
   const b = $('backup');
@@ -1125,6 +1203,9 @@ async function showOrderExtras(id) {
   if (r) $('shipmentStatus').textContent = 'Estado: ' + r.status;
   // "Volver a Pendiente" solo tiene sentido tras una solicitud (Solicitado / En revisión).
   $('markPending').hidden = !r || !['Solicitado', 'En revisión'].includes(r.status);
+  showProcess(r);
+  showTracking(r);
+  showOperations(id);
   try {
     const d = await (await api('orders/log?order_id=' + encodeURIComponent(id))).json();
     if (id !== compareOrderId) return; // ya se muestra otro pedido
@@ -1141,6 +1222,107 @@ async function showOrderExtras(id) {
     }
     $('logBox').querySelector('summary').textContent =
       'Historial del pedido (' + d.log.length + ')';
+  } catch {}
+}
+
+/** Nombre de cada etapa del proceso (registro de operaciones). */
+const STAGES = {
+  preparado: 'Preparado (falta la última confirmación)',
+  enviada_sin_confirmar: 'Solicitud enviada, resultado sin confirmar: revisa el celular',
+  confirmada: 'Solicitud confirmada (Yango busca repartidor)',
+  error: 'Último intento con error (no se repite solo)'
+};
+
+/** Etapa del proceso y precio del JSON frente al cotizado. */
+function showProcess(r) {
+  const el = $('processInfo');
+  if (!r) return void (el.hidden = true);
+  const quote = r.quote_cents;
+  const parts = [];
+  if (r.process_stage) parts.push('Proceso: ' + (STAGES[r.process_stage] || r.process_stage));
+  if (r.json_cents != null) {
+    parts.push('Delivery en el JSON: ' + money(r.json_cents));
+    if (quote != null) {
+      const d = quote - r.json_cents;
+      parts.push(
+        'Cotizado: ' +
+          money(quote) +
+          ' (diferencia ' +
+          (d >= 0 ? '+' : '−') +
+          money(Math.abs(d)) +
+          ')'
+      );
+    }
+  }
+  el.textContent = parts.join(' · ');
+  el.hidden = !parts.length;
+}
+
+/** Enlace de seguimiento: lo muestra con "Copiar" o pide pegarlo. */
+function showTracking(r) {
+  const box = $('trackingBox');
+  box.hidden = !r || !['Solicitado', 'En revisión', 'En camino', 'Entregado'].includes(r.status);
+  if (box.hidden) return;
+  const url = r.tracking_url;
+  $('trackingText').textContent = url ? 'Seguimiento:' : 'Seguimiento: aún no disponible.';
+  $('trackingLink').hidden = $('copyTracking').hidden = !url;
+  if (url) {
+    $('trackingLink').href = url;
+    $('trackingLink').textContent = url;
+  }
+}
+$('copyTracking').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('trackingLink').href);
+    msg('Enlace de seguimiento copiado.');
+  } catch {
+    msg('No se pudo copiar; el enlace es: ' + $('trackingLink').href);
+  }
+};
+$('saveTracking').onclick = async () => {
+  if (!compareOrderId) return;
+  try {
+    await api('orders/tracking', { order_id: compareOrderId, url: $('trackingInput').value });
+    $('trackingInput').value = '';
+    await load();
+    showOrderExtras(compareOrderId);
+    msg('Enlace de seguimiento guardado.');
+  } catch (e) {
+    msg(e.message);
+  }
+};
+
+/** Historial de operaciones del pedido (precios, tiempos, celular, errores). */
+async function showOperations(id) {
+  try {
+    const d = await (await api('operations?order_id=' + encodeURIComponent(id))).json();
+    if (id !== compareOrderId) return;
+    const tb = $('opsList');
+    tb.replaceChildren();
+    const bsOrEmpty = c => (c == null ? '' : money(c));
+    for (const o of d.operations) {
+      const tr = document.createElement('tr');
+      for (const v of [
+        boliviaTime(o.at),
+        o.stage,
+        o.result,
+        providerName(o.provider || ''),
+        bsOrEmpty(o.json_cents),
+        bsOrEmpty(o.quote_cents),
+        bsOrEmpty(o.final_cents),
+        o.diff_cents == null ? '' : (o.diff_cents >= 0 ? '+' : '−') + money(Math.abs(o.diff_cents)),
+        o.device || '',
+        o.duration_ms == null ? '' : (o.duration_ms / 1000).toFixed(1),
+        o.error || ''
+      ]) {
+        const td = document.createElement('td');
+        td.textContent = v;
+        tr.append(td);
+      }
+      tb.append(tr);
+    }
+    $('opsBox').querySelector('summary').textContent =
+      'Historial de operaciones (' + d.operations.length + ')';
   } catch {}
 }
 
@@ -1373,7 +1555,7 @@ async function finalRequest(id, provider, price, force) {
           '. Pedido ' +
           id +
           ' → En revisión: confirma en el celular si se publicó la solicitud.';
-    msg(t);
+    msg(t + (d.tracking_url ? ' Seguimiento: ' + d.tracking_url : ''));
     $('detailsStatus').textContent =
       t + (d.after?.length ? '\nPantalla: ' + d.after.slice(0, 6).join(' · ') : '');
   } finally {
@@ -1784,6 +1966,30 @@ async function importAndOpen() {
   }
 }
 $('importOrders').onclick = importAndOpen;
+
+/**
+ * Pedido por coordenadas o enlace de Google Maps (sin JSON): arma el pedido
+ * y usa el mismo camino que "Importar y comparar". El servidor lee las
+ * coordenadas (y expande los enlaces cortos de Google Maps).
+ */
+$('quickImport').onclick = () => {
+  const v = id => $(id).value.trim();
+  if (!v('quickFrom') || !v('quickTo'))
+    return msg('Escribe la ubicación del comercio y la del cliente.');
+  if (!v('quickCustomer') || !v('quickPhone'))
+    return msg('Faltan el nombre y el teléfono del cliente.');
+  const order = {
+    id: v('quickId') || 'M-' + new Date().toISOString().replace(/\D/g, '').slice(2, 14),
+    storeName: v('quickStore') || 'Pedido manual',
+    from_location: v('quickFrom'),
+    to_location: v('quickTo'),
+    customerName: v('quickCustomer'),
+    customerPhone: v('quickPhone'),
+    status: 'pending'
+  };
+  $('importText').value = JSON.stringify(order, null, 2);
+  importAndOpen();
+};
 // Enter importa; Shift+Enter inserta un salto de línea.
 $('importText').addEventListener('keydown', e => {
   if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;

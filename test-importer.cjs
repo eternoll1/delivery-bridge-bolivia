@@ -149,7 +149,70 @@ const alias = {
 assert.equal(normalize(alias).id, 'ALT-1');
 assert(normalize(alias).eligible);
 assert.equal(normalize(alias).customer, 'Cliente alternativo');
+// Ubicaciones por coordenadas o Google Maps (22/12/2026).
+{
+  const { parseLocation, isShortMapsLink } = require('./importer.cjs');
+  assert.deepStrictEqual(parseLocation('-17.7853, -63.1812'), [-17.7853, -63.1812]);
+  assert.deepStrictEqual(parseLocation('-17.7853 -63.1812'), [-17.7853, -63.1812]);
+  assert.deepStrictEqual(
+    parseLocation(
+      'https://www.google.com/maps/place/Tienda/@-17.78,-63.18,17z/data=!3m1!4b1!4m6!3m5!8m2!3d-17.7836!4d-63.1821'
+    ),
+    [-17.7836, -63.1821]
+  );
+  assert.deepStrictEqual(
+    parseLocation('https://www.google.com/maps?q=-17.7851,-63.1802'),
+    [-17.7851, -63.1802]
+  );
+  assert.deepStrictEqual(
+    parseLocation('https://www.google.com/maps/search/-17.7851,+-63.1802?entry=tts'),
+    [-17.7851, -63.1802]
+  );
+  assert.deepStrictEqual(
+    parseLocation('https://www.google.com/maps/@-17.79,-63.17,15z'),
+    [-17.79, -63.17]
+  );
+  assert.strictEqual(parseLocation('https://maps.google.com/?q=Plaza+principal'), null);
+  assert.strictEqual(parseLocation('0, 0'), null);
+  assert.strictEqual(parseLocation('-95, 10'), null);
+  assert(isShortMapsLink('https://maps.app.goo.gl/AbCd123'));
+  assert(!isShortMapsLink('https://www.google.com/maps/@-17.79,-63.17,15z'));
+  // Pedido con ubicaciones escritas en lugar de latitud/longitud.
+  const o = normalize({
+    id: 'M-1',
+    from_location: '-17.7836, -63.1821',
+    to_location: 'https://www.google.com/maps?q=-17.7851,-63.1802',
+    customerName: 'Cliente Prueba',
+    customerPhone: '70000000',
+    status: 'pending'
+  });
+  assert.deepStrictEqual(o.coords, [-17.7836, -63.1821, -17.7851, -63.1802]);
+  assert(o.url.includes('start-lat=-17.7836') && o.url.includes('end-lon=-63.1802'));
+  assert.throws(
+    () =>
+      normalize({
+        id: 'M-2',
+        from_location: 'https://maps.app.goo.gl/x',
+        to_location: '1,1',
+        customerName: 'A',
+        customerPhone: '70000000'
+      }),
+    /Enlace corto/
+  );
+  assert.throws(
+    () =>
+      normalize({
+        id: 'M-3',
+        from_location: 'cerca de la plaza',
+        to_location: '1,1',
+        customerName: 'A',
+        customerPhone: '70000000'
+      }),
+    /no reconocida/
+  );
+}
+
 console.log(
-  'Importador: seis casos anonimizados, lotes, envolturas, aliases, errores y bloqueos OK'
+  'Importador: seis casos anonimizados, lotes, envolturas, aliases, errores, bloqueos y ubicaciones (coordenadas / Google Maps) OK'
 );
 module.exports = { samples, pending };

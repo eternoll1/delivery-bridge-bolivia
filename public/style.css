@@ -558,3 +558,43 @@ td button {
   padding: 0;
   margin: 14px 0 0;
 }
+
+/* --- v0.6.0: pedido por coordenadas, seguimiento, operaciones, celular en uso --- */
+.quick-order,
+.advanced {
+  margin: 12px 0;
+}
+.quick-order summary,
+.advanced summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.tracking {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 10px 0;
+}
+.tracking input {
+  flex: 1 1 260px;
+}
+.tracking a {
+  word-break: break-all;
+}
+.table-wrap {
+  overflow-x: auto;
+}
+table.ops {
+  font-size: 12px;
+  width: 100%;
+}
+table.ops td,
+table.ops th {
+  padding: 4px 6px;
+  white-space: nowrap;
+}
+.device-pick {
+  display: block;
+  margin: 8px 0;
+}

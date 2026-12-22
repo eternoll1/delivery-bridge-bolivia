@@ -32,7 +32,8 @@ const {
   dumpXml,
   openAndQuote,
   fold,
-  createTimer
+  createTimer,
+  promoClose
 } = require('./yango-ui.cjs');
 
 // ---------------------------------------------------------------------------
@@ -41,6 +42,8 @@ const {
 
 /** Espera ms milisegundos. */
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+/** Caracteres por cada `input text` (con textos largos algunos teclados pierden letras). */
+const TYPE_CHUNK = 40;
 /** ¿El nodo n tiene el resource-id "com.yandex.yango:id/<id>"? */
 const rid = (n, id) => n['resource-id'] === 'com.yandex.yango:id/' + id;
 /** Devuelve el único elemento de la lista, o null si hay 0 o más de 1 (evita ambigüedades). */
@@ -353,11 +356,19 @@ async function prepareDetails(
    */
   // El primer intento puede usar la lectura guardada; los siguientes leen de
   // nuevo porque se está esperando un cambio en pantalla.
+  let promos = 0; // anuncios cerrados durante la preparación (máx. 2)
   const wait = async fn => {
     for (let i = 0; i < 4; i++) {
       const s = await get(i > 0),
         v = fn(s);
       if (v) return v;
+      // Pantalla no reconocida tapada por un anuncio: cerrarlo y volver a mirar.
+      const promo = promos < 2 && promoClose(s.a);
+      if (promo) {
+        promos++;
+        await tap(promo);
+        continue;
+      }
       await pause(pollPause);
     }
     throw Error('No se pudo ' + stage + '. Continúa manualmente; no se solicitó ningún envío.');
@@ -445,6 +456,26 @@ async function prepareDetails(
    */
   // The IME service can retain stale flags after its window disappears. Use the
   // actual IME insets source from WindowManager, and fail closed on ambiguity.
+  /** Escribe el texto en el campo con foco, por partes (el teclado pierde letras con textos largos). */
+  async function typeChunks(value) {
+    for (let i = 0; i < value.length; i += TYPE_CHUNK) {
+      const part = value.slice(i, i + TYPE_CHUNK);
+      // En `input text` los espacios se envían como %s.
+      await act(['shell', `input text ${quoteShell(part.replace(/ /g, '%s'))}`]);
+      if (i + TYPE_CHUNK < value.length) await pause(120);
+    }
+  }
+
+  /** Borra el campo con foco: Ctrl+A + Borrar y, por si el teclado no lo admite, Borrar n veces. */
+  async function clearField(n) {
+    try {
+      await act(['shell', 'input', 'keycombination', '113', '29']); // no existe en Android antiguos
+    } catch {}
+    await act(['shell', 'input', 'keyevent', '67']);
+    if (n > 0) await act(['shell', 'input', 'keyevent', ...Array(Math.min(n, 400)).fill('67')]);
+    await pause(300);
+  }
+
   async function hideKeyboard(key) {
     const f = await current();
     if (f[key]?.focused !== 'true') return false;
@@ -557,35 +588,82 @@ async function prepareDetails(
   timer.mark('destinatario Yo');
 
   // --- Pasos 5 y 6: escribir y verificar cada mensaje ----------------------
+  // Robustez (A72 / A26, 22/12/2026): el segundo campo a veces no recibía el
+  // foco o el teclado perdía letras con textos largos. Ahora:
+  //  - se escribe por partes de TYPE_CHUNK caracteres;
+  //  - si el campo no toma el foco, se vuelve a buscar y tocar (1 vez);
+  //  - si el texto leído no es IDÉNTICO al del JSON, se borra lo que
+  //    escribimos y se reescribe (1 vez). Si sigue mal: error, no se avanza.
+  //  Un campo con OTRO texto que no escribimos nosotros nunca se sobrescribe.
+  const focusedEmpty =
+    key =>
+    ({ a }) => {
+      const v = form(a);
+      return v.ready && v[key]?.focused === 'true' && !v[key].text ? v[key] : null;
+    };
+  const shows =
+    (key, value) =>
+    ({ a }) => {
+      const v = form(a);
+      return v.ready && v[key]?.text === value ? v : null;
+    };
+  /** Como wait(), pero devuelve null en lugar de lanzar error. */
+  const tryWait = async fn => {
+    try {
+      return await wait(fn);
+    } catch {
+      return null;
+    }
+  };
   for (const key of ['pickup', 'delivery']) {
-    stage = 'escribir y verificar ' + (key === 'pickup' ? 'recogida' : 'entrega');
-    let input = await findField(key);
+    const label = key === 'pickup' ? 'recogida' : 'entrega';
+    stage = 'escribir y verificar ' + label;
     const value = typed[key];
-    // Si el campo ya tiene OTRO texto, no se sobrescribe.
-    if (input.text && input.text !== value)
-      throw Error(
-        'El campo de ' + key + ' contiene otro texto. No se sobrescribió; revísalo manualmente.'
-      );
-    if (input.text !== value) {
-      // Dar foco al campo y esperar a que esté vacío y enfocado.
+    let wrote = false; // ¿ya escribimos algo en este campo?
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let input = await findField(key);
+      if (input.text === value) break;
+      if (input.text && !wrote)
+        throw Error(
+          'El campo de ' + label + ' contiene otro texto. No se sobrescribió; revísalo manualmente.'
+        );
+      // 1) Foco: tocar el campo y esperar a que esté enfocado.
       if (input.focused !== 'true') await tap(input);
-      await wait(({ a }) => {
-        const v = form(a);
-        return v.ready && v[key]?.focused === 'true' && !v[key].text ? v[key] : null;
-      });
-      // Escribir (en `input text` los espacios se envían como %s).
-      await act(['shell', `input text ${quoteShell(value.replace(/ /g, '%s'))}`]);
+      if (wrote) {
+        // Reintento: borrar nuestro texto incompleto antes de reescribir.
+        await clearField(input.text.length);
+      }
+      if (!(await tryWait(focusedEmpty(key)))) {
+        if (attempt === 0) continue; // volver a buscar y tocar el campo
+        throw Error(
+          'El campo de ' + label + ' no tomó el foco. Escríbelo a mano; no se pidió nada.'
+        );
+      }
+      // 2) Escribir por partes y releer.
+      await typeChunks(value);
+      wrote = true;
       await pause(450);
-      // Releer el campo hasta que muestre exactamente el texto enviado.
-      await wait(({ a }) => {
-        const v = form(a);
-        return v.ready && v[key]?.text === value ? v : null;
-      });
+      if (await tryWait(shows(key, value))) break;
+      if (attempt === 1)
+        throw Error(
+          'El campo de ' +
+            label +
+            ' no quedó igual al mensaje del pedido. Revísalo; no se pidió nada.'
+        );
     }
     // Each message is read back from its own field before leaving it. Avoid
     // reopening the fields just to verify again: doing so can dismiss the summary.
     await hideKeyboard(key);
     timer.mark(key === 'pickup' ? 'mensaje recogida' : 'mensaje entrega');
+  }
+  // Comprobación de AMBOS campos antes de seguir (si están a la vista).
+  {
+    const v = await current();
+    for (const key of ['pickup', 'delivery'])
+      if (v[key] && v[key].text !== typed[key])
+        throw Error(
+          'El mensaje de ' + key + ' no coincide con el pedido. Revísalo; no se pidió nada.'
+        );
   }
 
   // --- Paso 7: verificación final y precio (sin pulsar Pedir) --------------

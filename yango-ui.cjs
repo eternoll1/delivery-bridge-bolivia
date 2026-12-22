@@ -104,6 +104,44 @@ function fare(s) {
  *  - signature: "huella" de la pantalla (textos sin precios ni minutos) para
  *               detectar si la ruta cambió respecto a la pantalla anterior.
  */
+// ---------------------------------------------------------------------------
+// ANUNCIOS Y VENTANAS PROMOCIONALES (22/12/2026, pendiente de validar en el A72/A26)
+// ---------------------------------------------------------------------------
+/** Botones con los que se cierra una promoción (texto plegado, exacto). */
+const PROMO_CLOSE = [
+  'cerrar',
+  'close',
+  'ahora no',
+  'omitir',
+  'no, gracias',
+  'no gracias',
+  'mas tarde'
+];
+/** Si aparece cualquiera de estas palabras NO es una promoción: no se toca nada. */
+const NEVER_CLOSE = [
+  'pedir',
+  'confirmar',
+  'pagar',
+  'metodo de pago',
+  'sin numero de apartamento',
+  'remitente y receptor',
+  'destinatario',
+  'cancelar pedido',
+  'ingresar numero'
+];
+/**
+ * Botón para cerrar un anuncio o promoción, o null. Conservador: solo si hay
+ * UN botón de cierre conocido, clicable, y ninguna palabra de confirmación o
+ * pago en pantalla (nunca se confunde con "Pedir" ni con un diálogo del pedido).
+ * Solo se usa cuando la pantalla esperada NO se reconoce.
+ */
+function promoClose(a) {
+  const word = (label, w) => label === w || label.startsWith(w + ' ') || label.startsWith(w + ',');
+  if (a.some(n => NEVER_CLOSE.some(w => word(n.label, w)))) return null;
+  const close = a.filter(n => PROMO_CLOSE.includes(n.label) && center(n));
+  return close.length === 1 ? close[0] : null;
+}
+
 function inspect(xml) {
   const a = nodes(xml),
     tab = a.find(n => n.label === 'envios'),
@@ -138,6 +176,8 @@ function inspect(xml) {
   const from = clean(original(a.find(n => n.label.startsWith('tu direccion,'))));
   const to = clean(original(a.find(n => n.label.startsWith('yendo a,'))));
   return {
+    // Botón para cerrar una promoción (solo si no se ve la cotización).
+    promo: ready ? null : promoClose(a),
     from,
     to,
     tab,
@@ -230,7 +270,11 @@ async function dump(run) {
 async function foregroundPackage(run) {
   try {
     const out = (await run(['shell', 'dumpsys', 'activity', 'activities'])).toString();
-    return out.match(/(?:topResumedActivity|mResumedActivity)[=:]\s*ActivityRecord\{\S+ u\d+ ([\w.]+)\//)?.[1] || null;
+    return (
+      out.match(
+        /(?:topResumedActivity|mResumedActivity)[=:]\s*ActivityRecord\{\S+ u\d+ ([\w.]+)\//
+      )?.[1] || null
+    );
   } catch {
     return null;
   }
@@ -269,7 +313,9 @@ const STABLE_MS = 1500;
  *  - por defecto → modo SEGURO (openAndQuoteSafe), el método original.
  */
 async function openAndQuote(run, url, quoteShell, opts = {}) {
-  return opts.fast ? openAndQuoteFast(run, url, quoteShell, opts) : openAndQuoteSafe(run, url, quoteShell, opts);
+  return opts.fast
+    ? openAndQuoteFast(run, url, quoteShell, opts)
+    : openAndQuoteSafe(run, url, quoteShell, opts);
 }
 
 /** Envía el enlace a la app de Yango (`am start`). Lanza error si Android lo rechaza. */
@@ -302,7 +348,8 @@ async function openAndQuoteFast(
 ) {
   const timer = createTimer();
   let reads = 0,
-    tapped = false;
+    tapped = false,
+    promos = 0; // anuncios cerrados
   const before = await dumpBefore(run);
   // Sin lectura previa no se puede comparar: usar directamente el modo seguro.
   if (!before) return openAndQuoteSafe(run, url, quoteShell, { pause });
@@ -339,6 +386,14 @@ async function openAndQuoteFast(
     // Aún no se ve la cotización: tocar la pestaña Envíos (una vez) y seguir.
     if (!last.ready) {
       previous = null;
+      // Un anuncio tapa la pantalla: cerrarlo (máx. 2 veces) y seguir.
+      if (last.promo && promos < 2) {
+        promos++;
+        await run(['shell', 'input', 'tap', ...center(last.promo)]);
+        timer.mark('cerrar anuncio');
+        await pause(readPause);
+        continue;
+      }
       const p = center(last.tab);
       if (p && !tapped) {
         await run(['shell', 'input', 'tap', ...p]);
@@ -386,7 +441,11 @@ async function openAndQuoteFast(
       mode: 'rapido->seguro',
       reads: reads + safe.reads,
       tabTapped: tapped || safe.tabTapped,
-      timings: { 'intento rapido': first.total, ...safe.timings, total: first.total + safe.timings.total }
+      timings: {
+        'intento rapido': first.total,
+        ...safe.timings,
+        total: first.total + safe.timings.total
+      }
     };
   }
   return {
@@ -428,6 +487,7 @@ async function openAndQuoteFast(
 async function openAndQuoteSafe(run, url, quoteShell, { pause = sleep, initialWait = 2300 } = {}) {
   const timer = createTimer();
   let reads = 0;
+  let promos = 0; // anuncios cerrados
   // --- Paso 1 y 2: estado previo y limpieza de una cotización anterior.
   const before = await dumpBefore(run);
   let cleared = false;
@@ -478,6 +538,13 @@ async function openAndQuoteSafe(run, url, quoteShell, { pause = sleep, initialWa
     // Aún no se ve la cotización: tocar la pestaña Envíos (solo una vez) y esperar.
     if (!last.ready) {
       previous = null;
+      // Un anuncio tapa la pantalla: cerrarlo (máx. 2 veces) y seguir.
+      if (last.promo && promos < 2) {
+        promos++;
+        await run(['shell', 'input', 'tap', ...center(last.promo)]);
+        await pause(900);
+        continue;
+      }
       const p = center(last.tab);
       if (p && !tapped) {
         await run(['shell', 'input', 'tap', ...p]);
@@ -557,6 +624,7 @@ function createTimer() {
 }
 
 module.exports = {
+  promoClose,
   inspect,
   center,
   openAndQuote,

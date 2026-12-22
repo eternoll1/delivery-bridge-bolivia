@@ -122,7 +122,8 @@ assert.equal(form(nodes(details({ scroll: true }))).delivery.text, '');
 assert.equal(textForAdb('ubicación'), 'ubicacion');
 assert.throws(() => textForAdb('abc%s'));
 assert.equal(render('{cliente} {telefono}', { cliente: 'Sara', telefono: '123' }), 'Sara 123');
-async function scenario(existing = '', expand = false, contactMode = 'normal') {
+async function scenario(existing = '', expand = false, contactMode = 'normal', lossy = false) {
+  let lost = false; // lossy: la 1.ª escritura de la entrega pierde letras (teclado)
   let stage = 'quote',
     chosen = false,
     me = false,
@@ -182,12 +183,22 @@ async function scenario(existing = '', expand = false, contactMode = 'normal') {
         else if (y < 800) focus = 'pickup';
         else if (y >= 1236 && y <= 1278) focus = 'delivery';
         else throw Error('Unexpected tap ' + y);
+      } else if (args[2] === 'keyevent' && args.includes('67')) {
+        // Borrar: vacía el campo con foco.
+        if (focus === 'pickup') pickup = '';
+        else if (focus === 'delivery') delivery = '';
       }
     } else if (args[0] === 'shell' && args[1].startsWith('input text ')) {
       calls.push(args);
       assert(focus);
-      if (focus === 'pickup') pickup = messages.pickup;
-      else delivery = messages.delivery;
+      // Se AÑADE lo escrito (por partes), como hace el teclado real.
+      let t = args[1].slice('input text '.length).replace(/^'|'$/g, '').replace(/%s/g, ' ');
+      if (lossy && focus === 'delivery' && !lost) {
+        lost = true;
+        t = t.slice(0, -2); // el teclado se "come" dos letras
+      }
+      if (focus === 'pickup') pickup += t;
+      else delivery += t;
     }
     return Buffer.from('OK');
   };
@@ -206,7 +217,9 @@ async function scenario(existing = '', expand = false, contactMode = 'normal') {
   assert.deepEqual(r.typed, messages);
   assert.equal(pickup, messages.pickup);
   assert.equal(delivery, messages.delivery);
-  assert.equal(calls.filter(a => a[1].startsWith('input text ')).length, 2);
+  // Una escritura por campo (≤ 40 caracteres). Con pérdida de letras, la
+  // entrega se borra y se reescribe una vez.
+  assert.equal(calls.filter(a => a[1].startsWith('input text ')).length, lossy ? 3 : 2);
 }
 /**
  * requestOrder (pulsar "Pedir" tras la confirmación del operador): solo con el
@@ -276,6 +289,7 @@ async function requestScenarios() {
   await scenario('', false, 'direct');
   await scenario('', true, 'next');
   await scenario('texto anterior');
+  await scenario('', false, 'normal', true); // teclado que pierde letras: reintento
   await requestScenarios();
   console.log(
     'Detalles: dos campos separados, scroll, destinatario Yo, precio y bloqueo de texto anterior OK'
