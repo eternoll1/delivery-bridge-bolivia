@@ -426,7 +426,7 @@ function validate(b) {
 /**
  * Ejecuta un comando ADB en el celular configurado (máx. 12 s por comando).
  * Devuelve la salida como Buffer (bytes), necesario para las capturas PNG.
- * (La implementación está en adb.cjs, compartida con herramientas/diagnostico.cjs.)
+ * (La implementación está en adb.cjs, compartida con la herramienta de diagnóstico.)
  * Cada comando queda anotado en logs\automatizacion-AAAA-MM-DD.log
  * (automation-log.cjs) para saber dónde se quedó una automatización.
  */

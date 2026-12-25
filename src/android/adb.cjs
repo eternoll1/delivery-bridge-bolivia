@@ -5,7 +5,7 @@
  * ============================================================================
  *  Crea la función "run" que ejecuta un comando ADB en un celular concreto.
  *  La usan el servidor (server.cjs) y la herramienta de diagnóstico
- *  (herramientas/diagnostico.cjs), para que ambos hablen con el celular de la misma forma.
+ *  (la herramienta de diagnóstico), para que ambos hablen con el celular de la misma forma.
  *
  *  Ejemplo:
  *    const run = createAdb({ adb: 'C:\\...\\adb.exe', serial: 'SERIAL' });
