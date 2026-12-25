@@ -36,6 +36,7 @@
  *    POST /api/orders/preview      abrir ruta y cotizar (opcional: preparar)
  *    POST /api/orders/prepare      abrir ruta, cotizar y preparar formulario
  *    POST /api/orders/indrive-fill escribir teléfono y comentario en inDrive
+ *    POST /api/orders/uber-fill    elegir Moto y escribir destinatario e instrucciones en Uber
  *    POST /api/orders/request      pulsar Pedir / Ofrece tu precio (confirmado)
  *    POST /api/records             crear o editar un registro manual
  *    POST /api/open                abrir un enlace de ruta o la app de Yango
@@ -55,22 +56,23 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { parseOrders, normalize, isShortMapsLink } = require('./importer.cjs');
-const { openAndQuote } = require('./yango-ui.cjs');
-const { prepareDetails, render, requestOrder, textForAdb } = require('./yango-details.cjs');
-const indrive = require('./providers/indrive.cjs');
+const { parseOrders, normalize, isShortMapsLink } = require('./src/core/importer.cjs');
+const { openAndQuote } = require('./src/yango/yango-ui.cjs');
+const { prepareDetails, render, requestOrder, textForAdb } = require('./src/yango/yango-details.cjs');
+const indrive = require('./src/providers/indrive.cjs');
+const uber = require('./src/providers/uber.cjs');
 const { DatabaseSync } = require('node:sqlite');
-const reports = require('./reports.cjs');
-const quotes = require('./quotes.cjs');
-const orderLog = require('./order-log.cjs');
-const operations = require('./operations.cjs');
-const yangoApi = require('./providers/yango-api.cjs');
-const envios = require('./yango-envios.cjs');
-const yango = require('./providers/yango.cjs');
-const { createAdb, quoteShell } = require('./adb.cjs');
-const { createTouchGuard } = require('./touch-guard.cjs');
-const { createAutomationLog } = require('./automation-log.cjs');
-const { createAgent, readKind, PKG: AGENT_PKG } = require('./agent.cjs');
+const reports = require('./src/core/reports.cjs');
+const quotes = require('./src/core/quotes.cjs');
+const orderLog = require('./src/core/order-log.cjs');
+const operations = require('./src/core/operations.cjs');
+const yangoApi = require('./src/providers/yango-api.cjs');
+const envios = require('./src/yango/yango-envios.cjs');
+const yango = require('./src/providers/yango.cjs');
+const { createAdb, quoteShell } = require('./src/android/adb.cjs');
+const { createTouchGuard } = require('./src/android/touch-guard.cjs');
+const { createAutomationLog } = require('./src/android/automation-log.cjs');
+const { createAgent, readKind, PKG: AGENT_PKG } = require('./src/android/agent.cjs');
 
 // Carpeta raíz del proyecto (D:\YangoBridge), un nivel por encima de web/.
 const root = path.resolve(__dirname, '..');
@@ -268,6 +270,61 @@ function isForceable(r) {
   return !r.eligible && !!r.metadata;
 }
 /**
+ * Mensajes de recogida y entrega de un pedido (fila shipments + metadata):
+ * los guardados en detail_drafts_v24 o, si no hay, los de la plantilla.
+ */
+function orderMessages(r) {
+  const meta = JSON.parse(r.metadata);
+  const templates =
+    db
+      .prepare('SELECT pickup,delivery FROM branch_templates_v24 WHERE branch_key=?')
+      .get(branchKey(meta)) || defaultTemplates;
+  const values = {
+    sucursal: r.branch || r.order_name,
+    cliente: r.customer,
+    telefono: r.phone,
+    orden: r.order_id
+  };
+  return (
+    db
+      .prepare('SELECT pickup,delivery FROM detail_drafts_v24 WHERE order_id=?')
+      .get(r.order_id) || {
+      pickup: render(templates.pickup, values),
+      delivery: render(templates.delivery, values)
+    }
+  );
+}
+/** Mensajes tal como se escribieron en Yango (o null si no son compatibles). */
+function typedMessages(m) {
+  try {
+    return { pickup: textForAdb(m.pickup), delivery: textForAdb(m.delivery) };
+  } catch {
+    return null;
+  }
+}
+/** Cambia el estado del envío tras pulsar el botón de solicitud y lo anota. */
+function setSendStatus(id, prev, next, why) {
+  const now = new Date().toISOString();
+  db.prepare('UPDATE shipments SET status=?, updated_at=? WHERE order_id=?').run(next, now, id);
+  orderLog.logEvent(db, id, 'estado', `${prev} → ${next} (${why})`, now);
+}
+/** Guarda la pantalla tras la solicitud en D:\YangoBridge\diagnosticos (local). */
+function saveDiagnostic(id, providerId, xml) {
+  try {
+    const dir = path.join(root, 'diagnosticos');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(
+      dir,
+      `${providerId}-tras-solicitar-${String(id).replace(/[^\w-]/g, '_')}-${Date.now()}.xml`
+    );
+    fs.writeFileSync(file, xml);
+    return file;
+  } catch (e) {
+    logError('diagnostico ' + id, e);
+    return null;
+  }
+}
+/**
  * Expande un enlace CORTO de Google Maps (maps.app.goo.gl) siguiendo sus
  * redirecciones (máx. 5, 6 s en total) hasta el enlace largo, que sí tiene
  * coordenadas. Solo se consulta a Google el propio enlace de Google; no se
@@ -369,7 +426,7 @@ function validate(b) {
 /**
  * Ejecuta un comando ADB en el celular configurado (máx. 12 s por comando).
  * Devuelve la salida como Buffer (bytes), necesario para las capturas PNG.
- * (La implementación está en adb.cjs, compartida con diagnostico.cjs.)
+ * (La implementación está en adb.cjs, compartida con herramientas/diagnostico.cjs.)
  * Cada comando queda anotado en logs\automatizacion-AAAA-MM-DD.log
  * (automation-log.cjs) para saber dónde se quedó una automatización.
  */
@@ -1681,16 +1738,27 @@ const server = http.createServer(async (req, res) => {
     // --- Enviar de verdad (solo con confirmación explícita del operador) ----
     //   indrive-fill: en "Detalles" de inDrive escribe el teléfono del
     //                 destinatario y el comentario; devuelve el precio actual.
-    //   request:      pulsa UNA vez "Pedir" (Yango) u "Ofrece tu precio"
-    //                 (inDrive) con el precio exacto que confirmó el operador.
+    //   uber-fill:    en Uber elige Moto, pulsa "Siguiente" y escribe nombre,
+    //                 teléfono e instrucciones; devuelve el precio de "Confirmar entrega".
+    //   request:      pulsa UNA vez "Pedir" (Yango), "Ofrece tu precio" (inDrive)
+    //                 o "Confirmar entrega" (Uber) con el precio exacto confirmado.
     // Exige: pedido enviable (canSend, también forzado), elección guardada de
     // ese proveedor y el celular libre. Tras pulsar, el estado cambia para que
     // el mismo pedido no se pueda volver a solicitar por error.
-    if (p === '/api/orders/indrive-fill' || p === '/api/orders/request') {
+    if (
+      p === '/api/orders/indrive-fill' ||
+      p === '/api/orders/uber-fill' ||
+      p === '/api/orders/request'
+    ) {
       const id = str(b.order_id, 80, true),
         force = b.force === true,
-        providerId = p === '/api/orders/indrive-fill' ? 'indrive' : str(b.provider, 20, true);
-      if (!['yango', 'indrive'].includes(providerId)) fail('Proveedor sin envío automático.');
+        providerId =
+          p === '/api/orders/indrive-fill'
+            ? 'indrive'
+            : p === '/api/orders/uber-fill'
+              ? 'uber'
+              : str(b.provider, 20, true);
+      if (!['yango', 'indrive', 'uber'].includes(providerId)) fail('Proveedor sin envío automático.');
       const r = db
         .prepare(
           'SELECT s.*,i.eligible,i.metadata FROM shipments s JOIN imported_orders i ON i.order_id=s.order_id WHERE s.order_id=?'
@@ -1714,12 +1782,28 @@ const server = http.createServer(async (req, res) => {
         if (!q) fail('No hay cotización inDrive con ruta. Cotiza inDrive primero.', 409);
         return q.details.extra.route;
       };
+      // Ruta de la última cotización Uber (direcciones que Uber eligió).
+      const uberRoute = () => {
+        const q = quotes
+          .latestQuotes(db, id, 30, 'moto')
+          .history.find(h => h.provider === 'uber' && h.status === 'ok' && h.details?.extra?.route);
+        if (!q) fail('No hay cotización Uber con ruta. Cotiza Uber primero.', 409);
+        return q.details.extra.route;
+      };
+      const uberOrder = () => ({
+        route: uberRoute(),
+        service: 'moto',
+        name: r.customer || 'Cliente',
+        phone: r.phone,
+        pickupMsg: messages.pickup,
+        deliveryMsg: messages.delivery
+      });
       if (busy) fail('Hay otro comando en curso.', 409);
       busy = true;
       try {
         // Yango: lectura directa por ADB (la misma que preparó el formulario).
-        // inDrive: por el agente, igual que al cotizar (lecturas de ~0,3 s).
-        const fast = AGENT_ON && providerId === 'indrive';
+        // inDrive y Uber: por el agente, igual que al cotizar (lecturas de ~0,3 s).
+        const fast = AGENT_ON && providerId !== 'yango';
         let run;
         if (fast) {
           await agent.start();
@@ -1748,6 +1832,48 @@ const server = http.createServer(async (req, res) => {
           );
           return send(200, { ok: true, price: filled.price, route: filled.route });
         }
+        if (p === '/api/orders/uber-fill') {
+          const t0 = Date.now();
+          let filled;
+          try {
+            filled = await uber.prepareSend({ run, quoteShell }, uberOrder());
+          } catch (e) {
+            orderLog.logEvent(db, id, 'error', 'Uber: envío no preparado: ' + e.message);
+            operations.record(db, {
+              order_id: id,
+              stage: 'preparacion',
+              result: 'error',
+              provider: 'uber',
+              meta: JSON.parse(r.metadata),
+              distance_m: r.distance_m,
+              status: r.status,
+              device: await deviceLabel(),
+              duration_ms: Date.now() - t0,
+              error: e.message
+            });
+            fail(e.message, 422);
+          }
+          operations.record(db, {
+            order_id: id,
+            stage: 'preparacion',
+            result: 'preparado',
+            provider: 'uber',
+            meta: JSON.parse(r.metadata),
+            quote_cents: filled.price,
+            distance_m: r.distance_m,
+            status: r.status,
+            device: await deviceLabel(),
+            duration_ms: Date.now() - t0
+          });
+          orderLog.logEvent(
+            db,
+            id,
+            'preparado',
+            `Uber listo (moto, destinatario, teléfono e instrucciones escritos), Bs ${(filled.price / 100).toFixed(2)}. Falta confirmar "Confirmar entrega".` +
+              tag
+          );
+          return send(200, { ok: true, price: filled.price, route: filled.route });
+        }
         // --- request ---
         let done;
         const t0 = Date.now(),
@@ -1772,10 +1898,12 @@ const server = http.createServer(async (req, res) => {
           done =
             providerId === 'yango'
               ? await requestOrder(run, expected, { typed: typedMessages(messages) })
-              : await indrive.requestOffer(
-                  { run },
-                  { route: indriveRoute(), phone: r.phone, comment: messages.delivery, expected }
-                );
+              : providerId === 'uber'
+                ? await uber.requestSend({ run }, { ...uberOrder(), expected })
+                : await indrive.requestOffer(
+                    { run },
+                    { route: indriveRoute(), phone: r.phone, comment: messages.delivery, expected }
+                  );
         } catch (e) {
           if (e.xml) saveDiagnostic(id, providerId, e.xml);
           orderLog.logEvent(
@@ -1797,10 +1925,14 @@ const server = http.createServer(async (req, res) => {
           fail(e.message, 422);
         }
         const file = done.xml ? saveDiagnostic(id, providerId, done.xml) : null;
-        // Yango: el formulario desapareció → Solicitado. inDrive: la pantalla
-        // siguiente aún no está validada → En revisión (lo confirma el operador).
+        // Yango: el formulario desapareció → Solicitado. inDrive y Uber: la
+        // pantalla siguiente aún no está validada → En revisión (lo confirma el operador).
         const next = providerId === 'yango' ? 'Solicitado' : 'En revisión';
-        const label = providerId === 'yango' ? 'Pedir' : 'Ofrece tu precio';
+        const label = {
+          yango: 'Pedir',
+          indrive: 'Ofrece tu precio',
+          uber: 'Confirmar entrega'
+        }[providerId];
         setSendStatus(id, r.status, next, `${label} pulsado`);
         // Enlace de seguimiento: solo si la pantalla siguiente muestra uno REAL.
         const trackingUrl = operations.findTrackingUrl(done.after);

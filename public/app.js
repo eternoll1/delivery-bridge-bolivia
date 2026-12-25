@@ -293,7 +293,7 @@ form.onsubmit = async e => {
 // 3. ABRIR UNA RUTA MANUALMENTE Y ESTADO DEL USB
 // ---------------------------------------------------------------------------
 
-// Botón "Cargar ruta de prueba": rellena un enlace de ejemplo en Santa Cruz.
+// Botón "Cargar ruta de ejemplo": rellena un enlace de ejemplo en Santa Cruz.
 $('sample').onclick = () => {
   $('url').value =
     'https://yango.go.link/route?start-lat=-17.78329&start-lon=-63.18212&end-lat=-17.7645&end-lon=-63.1950&ref=yangobridge&adj_t=vokme8e_nd9s9z9&lang=es&adj_deeplink_js=1&adj_fallback=https%3A%2F%2Fyango.com%2F';
@@ -641,7 +641,7 @@ $('importFile').onchange = async e => {
   }
   $('importText').value = await f.text();
 };
-// Botón "Ejemplo ficticio": pega un pedido de prueba.
+// Botón "Pedido de ejemplo": pega un pedido ficticio (no es un cliente real).
 $('importSample').onclick = () => {
   $('importText').value = JSON.stringify(
     {
@@ -1460,9 +1460,12 @@ async function sendWith(id, q, btn, force = false) {
       : q.provider === 'indrive'
         ? 'Se guardará la elección y se escribirán en inDrive el teléfono del cliente y el comentario.\n' +
           'Antes de pulsar "Ofrece tu precio" te pediré una ÚLTIMA confirmación con el precio real.'
-        : 'Se guardará la elección. Completa el envío en la app de ' +
-          name +
-          ' (no se pide nada desde aquí).') +
+        : q.provider === 'uber' && currentService === 'moto'
+          ? 'Se guardará la elección y en Uber se elegirá Moto y se escribirán el nombre y teléfono del cliente y las instrucciones.\n' +
+            'Antes de pulsar "Confirmar entrega" te pediré una ÚLTIMA confirmación con el precio real.'
+          : 'Se guardará la elección. Completa el envío en la app de ' +
+            name +
+            ' (no se pide nada desde aquí).') +
     '\n\n¿Continuar?';
   if (!confirm(question)) return;
   if (force) forcedOk.add(id);
@@ -1494,6 +1497,11 @@ async function sendWith(id, q, btn, force = false) {
       const f = await (await api('orders/indrive-fill', { order_id: id, force })).json();
       refreshScreen();
       await finalRequest(id, 'indrive', f.price, force);
+    } else if (q.provider === 'uber' && currentService === 'moto') {
+      msg('Uber: eligiendo Moto y escribiendo destinatario e instrucciones…');
+      const f = await (await api('orders/uber-fill', { order_id: id, force })).json();
+      refreshScreen();
+      await finalRequest(id, 'uber', f.price, force);
     } else {
       msg(
         'Elección guardada: ' +
@@ -1520,7 +1528,7 @@ async function sendWith(id, q, btn, force = false) {
  */
 async function finalRequest(id, provider, price, force) {
   const name = providerName(provider);
-  const button = provider === 'yango' ? 'Pedir' : 'Ofrece tu precio';
+  const button = { yango: 'Pedir', indrive: 'Ofrece tu precio', uber: 'Confirmar entrega' }[provider];
   const ok = confirm(
     'ÚLTIMA CONFIRMACIÓN · pedido ' +
       id +

@@ -4,7 +4,8 @@ Panel web local para cotizar, preparar y seguir **envíos de paquetes en moto** 
 flujo aparte) en **Yango**, **Uber Envíos** e **inDrive Entregas**. Usa las cuentas personales de
 cada app en un celular Android conectado por USB.
 
-Versión vigente: **0.6.0**.
+Versión vigente: **0.7.0**. Carpeta oficial única: `D:\YangoBridge\web` (las versiones quedan en
+GitHub; no se crean copias por versión).
 
 ## Qué hace
 
@@ -17,8 +18,9 @@ Versión vigente: **0.6.0**.
 - **Prepara y solicita el envío** con el botón **Enviar**:
   - Yango: moto, destinatario "Yo" y los mensajes de recogida y entrega por separado;
   - inDrive: teléfono del cliente y comentario para el repartidor;
+  - Uber: Moto, nombre y teléfono del cliente e instrucciones de entrega y de recogida;
   - al final, una **última confirmación** con el precio real; solo si el operador acepta se
-    pulsa Pedir (Yango) u Ofrece tu precio (inDrive), una sola vez.
+    pulsa Pedir (Yango), Ofrece tu precio (inDrive) o Confirmar entrega (Uber), una sola vez.
 - **Sigue el envío**:
   - estados Solicitado, En camino, Entregado, Cancelado y En revisión;
   - avisos en cada cambio de estado e historial con fecha y hora;
@@ -31,12 +33,32 @@ Versión vigente: **0.6.0**.
   - API oficial de Yango Delivery, para cotizar sin celular y crear hasta 4 envíos a la vez;
   - **Delivery Agent**, una APK auxiliar de solo lectura que acelera las lecturas de pantalla.
 
-El sistema **nunca solicita un repartidor por su cuenta**. Al pulsar **Enviar**, Yango e inDrive
-quedan preparados y el panel pide una **última confirmación con el precio real**; solo entonces se
-pulsa una vez Pedir (Yango) u Ofrece tu precio (inDrive), y solo si la pantalla coincide con lo
-confirmado. Uber (Siguiente) y la confirmación por API siguen siendo manuales.
+El sistema **nunca solicita un repartidor por su cuenta**. Al pulsar **Enviar**, Yango, inDrive y
+Uber quedan preparados y el panel pide una **última confirmación con el precio real**; solo
+entonces se pulsa una vez Pedir (Yango), Ofrece tu precio (inDrive) o Confirmar entrega (Uber), y
+solo si la pantalla coincide con lo confirmado. La confirmación por API sigue siendo manual.
 
-## Novedades de la versión 0.6.0
+## Últimos cambios
+
+### Versión 0.7.0
+
+- **Proyecto ordenado:** código en `src/` por área (core, android, yango, providers), verificaciones
+  en `verificacion/` (se ejecutan todas con `node verificar.cjs`), herramientas en `herramientas/`
+  y documentación de la API de Yango en `docs/`. Se eliminaron las copias por versión y el
+  emulador Android (no se usaban).
+- **Uber cotiza de nuevo y más rápido:** Uber cambió la pantalla "Opciones de entrega" y ahora
+  se lee con `uiautomator` / Delivery Agent (el OCR confundía etiquetas del mapa con la ruta).
+  Medido en el A72 con el agente el 25/12/2026: **19 s** desde el inicio de Uber y **4 s** si la
+  ruta ya está puesta (antes 71–110 s o fallaba). Se recupera si la lista de opciones queda
+  expandida o si Uber quedó en "Revisa la entrega".
+- **Envío directo en Uber (moto):** Enviar elige Moto, pulsa Siguiente (y "Confirma el punto de
+  partida" si aparece), escribe nombre y teléfono del cliente y las instrucciones de entrega y de
+  recogida, verifica todo y pide la última confirmación con el precio de "Confirmar entrega".
+  Validado en el A72 hasta "Confirmar entrega" (sin pulsarlo): preparar tarda 12–32 s.
+- **Corregido:** desde el 18/12 faltaban cuatro funciones del servidor y la solicitud real de
+  Yango e inDrive fallaba; restauradas, con una verificación nueva que lo detecta.
+
+### Versión 0.6.0
 
 - **Pedido por coordenadas o Google Maps:** en "Importar pedidos" → *Pedido por coordenadas o
   enlace de Google Maps* se escribe el comercio y el cliente como `lat, lon`, enlace largo de
@@ -62,20 +84,6 @@ confirmado. Uber (Siguiente) y la confirmación por API siguen siendo manuales.
   ADB normal (sin reintentos).
 - Panel más limpio: herramientas de diagnóstico en *Herramientas avanzadas*.
 
-## Novedades de la versión 0.5.2
-
-- **Envío real con confirmación final:** Enviar prepara la app y pide la última confirmación con
-  el precio leído en el celular. Yango: si aparece "Sin número de apartamento", se pulsa
-  "Continuar sin número". La pantalla posterior se guarda en `diagnosticos\`.
-- **Envío forzado** de cualquier pedido importado (completado, prueba…), con una confirmación.
-- **Volver a Pendiente:** tras cancelar una solicitud en la app, el pedido se puede enviar de nuevo.
-- **inDrive más rápido y estable:** entrega por coordenadas (enlace `geo:`), recogidas aprendidas
-  por sucursal, descarte de otras localidades, segunda búsqueda si inDrive no responde, cierre del
-  buscador al rendirse y detección de precio desactualizado.
-- **Diálogo "¿Dónde quieres cotizar?"** (Yango, inDrive, Uber) que recuerda la última elección.
-- **Delivery Agent encendido por defecto**, registro de la automatización, reconexión USB y
-  registro de precios por pedido.
-
 ## Tecnologías
 
 | Componente | Tecnología |
@@ -84,7 +92,7 @@ confirmado. Uber (Siguiente) y la confirmación por API siguen siendo manuales.
 | Interfaz | HTML, CSS y JavaScript sin frameworks (`public/`) |
 | Base de datos | SQLite (archivo local) |
 | Control del celular | ADB (Android Platform Tools) y `uiautomator` |
-| Lectura de mapas (Uber) | OCR incluido en Windows 10/11 (`tools/ocr.ps1`) |
+| Lectura de mapas (Uber, respaldo) | OCR incluido en Windows 10/11 (`src/android/ocr.ps1`) |
 | Detector de uso manual | `adb shell getevent` (pantalla y botones físicos) |
 | Delivery Agent (opcional) | Kotlin, instrumentación Android (`UiAutomation`), sin root ni accesibilidad |
 
@@ -104,23 +112,33 @@ D:\YangoBridge\
 Los datos, secretos y registros viven **fuera** de `web\`. El servidor los busca en la carpeta
 superior. `.gitignore` impide subirlos por error.
 
-| Archivo o carpeta | Función |
+```
+web\
+├─ server.cjs          servidor HTTP y API (su cabecera documenta todas las rutas)
+├─ verificar.cjs       ejecuta todas las verificaciones automáticas
+├─ public\             panel web (HTML, CSS y JavaScript sin frameworks)
+├─ src\
+│  ├─ core\            pedidos, comparador, historial, cierres y registro de operaciones
+│  ├─ android\         ADB, Delivery Agent, detector de uso manual, OCR y lectura de pantallas
+│  ├─ yango\           cotización, formulario y solicitud en la app de Yango; API de Yango
+│  └─ providers\       un adaptador por proveedor: Yango, Uber, inDrive, API de Yango, estimación
+├─ verificacion\       verificaciones automáticas; pantallas\ = pantallas reales anonimizadas
+├─ herramientas\       diagnostico.cjs (tiempos en el celular real)
+├─ docs\yango-api\     plantilla de configuración y colección Postman de la API de Yango
+└─ agent-android\      código Kotlin del Delivery Agent (APK opcional)
+```
+
+| Archivo | Función |
 |---|---|
-| `server.cjs` | Servidor HTTP y API. Su cabecera documenta todas las rutas. |
-| `importer.cjs` | Lectura, normalización y elegibilidad de los pedidos. |
-| `quotes.cjs`, `providers/` | Comparador y proveedores: Yango, Uber, inDrive, API de Yango y estimación interna. |
-| `yango-ui.cjs`, `yango-details.cjs`, `android-ui.cjs` | Lectura de pantalla, preparación del formulario de Yango y pulsación de Pedir tras la confirmación. |
-| `yango-envios.cjs` | Envíos por la API oficial de Yango (opcional). |
-| `order-log.cjs`, `reports.cjs` | Historial, vigilante de 5 minutos, bitácora, cierres, CSV y respaldos. |
-| `touch-guard.cjs` | Detector de uso manual del celular. |
-| `agent.cjs`, `agent-android/` | Conexión con Delivery Agent y su código Kotlin. |
-| `adb.cjs`, `ocr.cjs`, `tools/ocr.ps1` | ADB con tiempo límite y reconexión, y OCR de Windows. |
-| `automation-log.cjs` | Registro de la automatización (comandos y proveedores, sin datos personales). |
-| `operations.cjs` | Registro de operaciones y precios por etapa, y enlaces de seguimiento. |
-| `diagnostico.cjs` | Medición de tiempos en el celular real. |
-| `ejemplos/` | Plantilla de configuración de la API de Yango. |
-| `postman/` | Colección para probar la API oficial de Yango a mano (sin token). |
-| `test-*.cjs`, `fixtures/` | Pruebas automáticas con pantallas reales anonimizadas (`test-envio.cjs`: envío en inDrive). |
+| `src/core/importer.cjs` | Lectura, normalización, coordenadas, enlaces de Google Maps y elegibilidad. |
+| `src/core/quotes.cjs` | Comparador de proveedores. |
+| `src/core/order-log.cjs`, `src/core/reports.cjs` | Historial, vigilante de 5 minutos, bitácora, cierres, CSV y respaldos. |
+| `src/core/operations.cjs` | Registro de operaciones y precios por etapa, y enlaces de seguimiento. |
+| `src/android/adb.cjs`, `agent.cjs`, `touch-guard.cjs` | ADB con tiempo límite, Delivery Agent y detector de uso manual. |
+| `src/android/android-ui.cjs`, `ocr.cjs` | Lectura de pantallas comunes y OCR de Windows. |
+| `src/android/automation-log.cjs` | Registro de la automatización (sin datos personales). |
+| `src/yango/yango-ui.cjs`, `yango-details.cjs` | Cotización, formulario de Yango y pulsación de Pedir tras la confirmación. |
+| `src/yango/yango-envios.cjs` | Envíos por la API oficial de Yango (opcional). |
 
 ## Requisitos e instalación en Windows
 
@@ -135,10 +153,10 @@ superior. `.gitignore` impide subirlos por error.
 6. **Prueba la instalación** desde `D:\YangoBridge\web`:
 
    ```powershell
-   Get-ChildItem test-*.cjs | ForEach-Object { node $_.Name }
+   node verificar.cjs
    ```
 
-   Cada prueba imprime una línea con **OK**. No usan el celular ni la base real.
+   Cada verificación imprime **OK**; al final, `14/14 correctas`. No usan el celular ni la base real.
 
 ### Actualizar a una versión nueva
 
@@ -146,14 +164,14 @@ superior. `.gitignore` impide subirlos por error.
 2. En `D:\YangoBridge\web`: `git pull` (o reemplaza la carpeta por la nueva copia).
 3. Si cambió `agent-android\`, vuelve a compilar la APK y desinstala la anterior del celular:
    `adb uninstall bo.deliverybridge.agent` (el servidor instala la nueva al cotizar).
-4. Ejecuta las pruebas (paso 6) y vuelve a iniciar con `node server.cjs`.
+4. Ejecuta `node verificar.cjs` y vuelve a iniciar con `node server.cjs`.
 
 La base de datos, los respaldos y los registros (`D:\YangoBridge\database`, `backups`, `logs`)
 no se tocan al actualizar; las tablas nuevas se crean solas.
 
 ### API de Yango Delivery (opcional)
 
-1. Copia `ejemplos\yango-api.ejemplo.json` a `D:\YangoBridge\config\yango-api.json`.
+1. Copia `docs\yango-api\yango-api.ejemplo.json` a `D:\YangoBridge\config\yango-api.json`.
 2. Escribe el token en ese archivo.
 3. Con solo el token, Yango aparece en el comparador como "Yango (API)" y se cotiza sin celular.
 4. Con `"envios": true` se habilita crear envíos desde el panel, siempre con confirmación del
@@ -189,7 +207,7 @@ Variables de entorno opcionales (defínelas antes de arrancar, por ejemplo
 
 **Diagnóstico.**
 
-- `node diagnostico.cjs apps | yango | lote` mide tiempos en el celular real.
+- `node herramientas/diagnostico.cjs apps | yango | lote` mide tiempos en el celular real.
 - Los errores inesperados quedan en `D:\YangoBridge\logs\bridge-AAAA-MM-DD.log`.
 - **Registro de la automatización:** `D:\YangoBridge\logs\automatizacion-AAAA-MM-DD.log` anota cada
   comando enviado al celular, su duración y su resultado, y el inicio y fin de cada proveedor.
@@ -269,7 +287,10 @@ lectura**:
      (inDrive → estado *En revisión*, a confirmar en el celular). Si la ruta, el destinatario, los
      mensajes o el precio no coinciden, no se pulsa nada. Si se cancela, el formulario queda
      listo para pulsarlo a mano.
-   - En **Uber** solo se guarda la elección: el envío se completa en su app.
+   - En **Uber (moto)** se elige Moto, se pulsa Siguiente y se escriben el nombre y teléfono del
+     cliente (contacto de entrega) y los mensajes de entrega y de recogida (instrucciones). La
+     última confirmación pulsa **Confirmar entrega** una vez (estado *En revisión*, a confirmar
+     en el celular). Uber en auto: solo se guarda la elección.
    - **Envío forzado:** cualquier pedido "solo consulta" (completado, de prueba, entrega externa
      u otro motivo) muestra **Enviar (forzado)**. Al cotizar con Enter aparece **una** confirmación
      con los motivos ("¿Estás seguro?"); al pulsar Enviar, la confirmación de envío repite el aviso.
@@ -278,7 +299,7 @@ lectura**:
    - También puedes abrir el pedido con **Ver QR de Yango** o **Copiar enlace**.
 4. **Registro de precios.** En la tabla de registros, bajo **Comparar precios**, se ve la hora en
    que se generó el pedido y la hora y los precios de la última comparación (todo queda guardado).
-5. **Solicitar a mano** (Uber, o si se canceló la última confirmación): el operador pulsa el botón
+5. **Solicitar a mano** (Uber en auto, o si se canceló la última confirmación): el operador pulsa el botón
    en la app y marca **Ya pedí el envío (Solicitado)** en el panel.
    - Con la API de Yango, **Enviar por Yango** crea el envío y muestra el precio ofertado.
    - El repartidor solo se busca cuando el operador lo confirma.
@@ -297,7 +318,7 @@ lectura**:
 
 ## Limitaciones actuales
 
-- **Pendiente de validar en el celular (v0.6.0):** escritura de los dos campos en el A72 y el
+- **Pendiente de validar en el celular:** escritura de los dos campos en el A72 y el
   A26, cierre de anuncios reales de Yango, selector de dos celulares, enlaces cortos de Google
   Maps y la pantalla de Yango después de "Pedir" (para leer el enlace de seguimiento). El
   enlace de seguimiento se pega a mano hasta que se valide dónde lo muestra Yango.
@@ -308,12 +329,13 @@ lectura**:
   | Proveedor | Con ADB | Con Delivery Agent |
   |---|---|---|
   | Yango | 11–20 s | ~7,5 s |
-  | Uber | 21–34 s | 12–19 s |
+  | Uber | 21–34 s (71 s el 25/12/2026) | 19 s (4 s con la ruta ya puesta) |
   | inDrive | 28–40 s | 9–15 s |
 
 - **El celular no debe usarse a mano** durante la cotización o la preparación.
-- **Envío automático solo en Yango e inDrive.** Uber se cotiza y el operador completa el pedido en
-  la app.
+- **Uber tras "Confirmar entrega":** la pantalla siguiente aún no está validada; el pedido queda
+  **En revisión** hasta que el operador confirma en el celular. El método de pago es el que tenga
+  la cuenta de Uber (el sistema no lo cambia).
 - **inDrive tras "Ofrece tu precio":** la pantalla siguiente aún no está validada. Por eso el
   pedido queda **En revisión** hasta que el operador confirma en el celular.
 - **inDrive** muestra un precio **sugerido** ("desde"); el precio final depende de las ofertas.
